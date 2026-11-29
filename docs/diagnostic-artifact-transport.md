@@ -3,8 +3,8 @@
 `ArtifactUploadClient` is an opt-in transport for an already prepared Bowl schema 2
 crash ZIP. `DiagnosticOutboxConsumer` separately implements the cooperative Bowl
 `outboxProtocol: 1` case lifecycle. Neither component is integrated into
-`LaunchAsync`. The default-off standalone `GeneralUpdate.Diagnostics.Host`
-now schedules startup replay and periodic retries independently of upgrades.
+`LaunchAsync`. `DiagnosticOutboxHost` schedules startup replay and periodic
+retries independently of upgrades, and is disabled unless a host opts in.
 
 The host must provide a stable ZIP snapshot, `manifest.json` at its root, and
 matching metadata. Retain the **same ZIP bytes** for retries, including after a
@@ -77,74 +77,74 @@ during deletion cannot trigger a regenerated upload. The host must also enumerat
 the same stripe lock. Tombstones count against Bowl's admission limits until
 removed; a cleanup failure can therefore cause exit-code-only degradation.
 
-## Standalone host (default off)
+## Hosting the outbox (default off)
 
-Publish the executable separately from the application and upgrade worker. It
-must not be a download/pipeline hook or a child whose completion is awaited by
-`LaunchAsync`. Existing update APIs, reports, hooks and IPC are unchanged. A
-supervisor starts the diagnostic process after consent/configuration deployment
-and restarts it when it exits unexpectedly; Windows service integration is the
-supervisor's responsibility (this is a foreground executable, not a Windows
-Service). Use .NET 10 for managed deployment, or publish its Native AOT binary:
+Run `DiagnosticOutboxHost` from a separate long-lived process, not from the
+upgrade worker. It must not be a download/pipeline hook or a child whose
+completion is awaited by `LaunchAsync`. Existing update APIs, reports, hooks and
+IPC are unchanged. A supervisor starts that process after consent/configuration
+deployment and restarts it when it exits unexpectedly; Windows service
+integration is the supervisor's responsibility. The library supplies the
+scheduler, not an executable, so the hosting process owns its
+argument/environment parsing, signal handling and logging:
 
-```powershell
-dotnet publish src\GeneralUpdate.Diagnostics.Host -c Release -r win-x64 -o diagnostic-host
-# Environment values must come from trusted deployment configuration, never a case manifest.
-$env:GENERALUPDATE_DIAGNOSTICS_ENABLED = 'true'
-$env:GENERALUPDATE_DIAGNOSTICS_TENANT = 'configured-tenant'
-$env:GENERALUPDATE_DIAGNOSTICS_APP_KEY = 'configured-app'
-$env:GENERALUPDATE_DIAGNOSTICS_SCAN_SECONDS = '60'
-$env:GENERALUPDATE_DIAGNOSTICS_UPLOAD_SECONDS = '30'
-.\diagnostic-host\GeneralUpdate.Diagnostics.Host.exe `
-  'C:\application\fail' 'https://gateway.example/Fault/UploadArtifact'
+```csharp
+var options = new DiagnosticOutboxHostOptions
+{
+    Enabled = true,
+    FailDirectory = root,
+    Endpoint = new Uri("https://gateway.example/Fault/UploadArtifact"),
+    TenantId = configuredTenant,   // trusted deployment configuration, never case evidence
+    AppKey = configuredAppKey,
+    ScanInterval = TimeSpan.FromMinutes(1),
+    UploadTimeout = TimeSpan.FromSeconds(30),
+};
+using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+var host = new DiagnosticOutboxHost(options, e => Log(e), http);
+var completion = host.StartAsync(shutdownToken);   // queues work and returns immediately
+// ... await completion only at host shutdown, never inside the upgrade lifecycle
 ```
 
-Unset or `false` enablement exits successfully with `Disabled` without checking
-arguments, touching the outbox, or making HTTP requests. Any other enablement
-value is a configuration error. Enabled mode requires an explicit root, HTTPS
-endpoint, nonempty tenant and app key. Scan interval is 0.1 seconds through one
-day; upload timeout is positive and at most two minutes. Numeric environment
-values use invariant decimal seconds. Options are copied at construction, not
-read from evidence. The executable rejects redirects, disables proxies, and uses
-normal system TLS trust; it has no certificate-validation bypass. Install the
-deployment CA in the OS trust store and secure/authenticate the gateway.
+`Enabled = false` notifies `Disabled` and never touches the outbox: no
+`HttpClient` or endpoint is required and no HTTP request is made. When enabled,
+construction requires a client and an explicit endpoint, and rejects a
+`ScanInterval` outside 0.1 seconds through one day; `UploadTimeout` must be
+positive and at most two minutes. Options are copied at construction, not read
+from evidence; do not change tenant/app/endpoint for an existing outbox. The
+caller owns the HTTP client and its policies and must keep both alive until
+completion: redirect handling, proxy use, TLS trust and authentication belong to
+the hosting process. Install the deployment CA in the OS trust store and
+secure/authenticate the gateway.
 
-On startup it immediately enumerates version/GUID directories, skips `.locks`
-and non-case names, and finishes confirmed tombstones under their stripe lock.
-It scans serially, with a full configured interval after each scan, so scans
-never overlap and each case has at most one attempt per scan. Recoverable disk,
-manifest, HTTP and upload-timeout errors are reported per case/directory and
-preserve evidence; malformed cases do not prevent other cases being processed.
-A missing root is reported and retried, not created automatically. Directory
-chains are checked for links/reparse points before enumeration and consumption;
-streaming enumeration checks cancellation between entries. An inaccessible or
-changed directory can defer the rest of that directory to the next scan. The
-same private-local-filesystem/ACL and protocol-1 deployment prerequisites apply;
-these checks do not defeat a hostile local writer racing path replacement.
-Legacy unmarked cases remain skipped: the executable offers no legacy override.
+On startup the host immediately enumerates version/GUID directories, skips
+`.locks` and non-case names, and finishes confirmed tombstones under their
+stripe lock. It scans serially, with a full configured interval after each scan,
+so scans never overlap and each case has at most one attempt per scan.
+Recoverable disk, manifest, HTTP and upload-timeout errors are reported per
+case/directory and preserve evidence; malformed cases do not prevent other cases
+being processed. A missing root is reported and retried, not created
+automatically. Directory chains are checked for links/reparse points before
+enumeration and consumption; streaming enumeration checks cancellation between
+entries. An inaccessible or changed directory can defer the rest of that
+directory to the next scan. The same private-local-filesystem/ACL and protocol-1
+deployment prerequisites apply; these checks do not defeat a hostile local
+writer racing path replacement. Legacy unmarked cases remain skipped: there is
+no legacy override.
 
-`Started`, `ScanStarted`, `ScanCompleted`, `ConfirmedAndDeleted`,
-`TombstoneDeleted`, `Deferred` and `Stopped` are timestamped on stdout; errors
-include exception type and message on stderr. Paths/messages may contain
-sensitive information: protect and retain these logs appropriately. `Deferred`
-means busy, incomplete, unmarked or unconfirmed, not success. A failed scan will
-still emit `ScanCompleted`; inspect `Error` events, not that marker alone.
-Configuration/unexpected process errors exit 1; ordinary scan errors keep
-retrying. Ctrl+C and Unix SIGTERM cancel the scan/upload and emit `Stopped`;
-supervisors must allow the handler to finish before force-killing. Force-kill
-releases OS locks, and next startup replays persisted snapshots/tombstones.
-Cancellation cannot interrupt a synchronous filesystem operation or a broken
-HTTP handler that ignores its token; shutdown grace must account for this.
-
-Applications with their own long-lived process can instead explicitly construct
-`DiagnosticOutboxHost(options, observer, httpClient)` and retain the task from
-`StartAsync(shutdownToken)`. `StartAsync` queues work and returns immediately;
-await that task only at host shutdown, not in the upgrade lifecycle. The caller
-owns the HTTP client and policies and must keep it alive until completion.
-Observer callbacks must be quick and thread-safe. Observer failures and
-unexpected faults fail the completion task, so callers must observe it. Host
-cancellation completes normally; upload timeout is an observable case error.
-Do not dynamically change tenant/app/endpoint for an existing outbox.
+`Disabled`, `Started`, `ScanStarted`, `ScanCompleted`, `ConfirmedAndDeleted`,
+`TombstoneDeleted`, `Deferred`, `Error` and `Stopped` are delivered to the
+observer together with the case path, and `Error` carries the exception. Paths
+and messages may contain sensitive information: protect and retain these logs
+appropriately. `Deferred` means busy, incomplete, unmarked or unconfirmed, not
+success. A failed scan still emits `ScanCompleted`; inspect `Error` events, not
+that marker alone. Observer callbacks must be quick and thread-safe, and their
+exceptions fail the completion task, so callers must observe it. Configuration
+errors surface as thrown exceptions; ordinary scan errors keep retrying.
+Cancellation completes normally with `Stopped`, so a supervisor must allow the
+handler to finish before force-killing. Force-kill releases OS locks, and the
+next startup replays persisted snapshots/tombstones. Cancellation cannot
+interrupt a synchronous filesystem operation or a broken HTTP handler that
+ignores its token; shutdown grace must account for this.
 
 ### No inferred attempt association
 
@@ -170,9 +170,9 @@ implement a record-context API in the absence of a trustworthy source.
 Diagnostic unit tests cover startup replay, periodic discovery/retry, missing
 root recovery, per-case errors, timeout/cancellation, another process holding the
 stripe, trusted configuration, no record fields, and tombstone recovery. Native
-AOT smoke covers the scheduler and consumer; CI publishes the production host
-on Windows and Linux. These use local fixtures/mock HTTP and are **not** evidence
-of real Bowl watchdog/dump capture or a deployed GeneralSpace service.
+AOT smoke covers the scheduler and consumer on Windows and Linux. These use
+local fixtures/mock HTTP and are **not** evidence of real Bowl watchdog/dump
+capture or a deployed GeneralSpace service.
 The cross-repository follow-up reuses GeneralSpace #326's
 `diagnostic-three-repo.yml`/`eng/diagnostic-three-repo.py` with exact source SHAs
 and must separately report real writer/API verification versus complete
