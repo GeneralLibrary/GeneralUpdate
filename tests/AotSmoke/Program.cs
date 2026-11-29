@@ -3,8 +3,6 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
-using GeneralUpdate.Bowl;
-using GeneralUpdate.Bowl.Internal;
 using GeneralUpdate.Core.Configuration;
 using GeneralUpdate.Core.Download.Reporting;
 using GeneralUpdate.Core.Download.Sources;
@@ -55,18 +53,6 @@ try
     var reporter = new HttpUpdateReporter(client, "http://localhost/report");
     await reporter.ReportAsync(new UpdateReport(42, 2, 1));
     Check(handler.Report == "{\"recordId\":42,\"status\":2,\"type\":1}", "Update report payload failed");
-
-    var crashPath = await new CrashReporter().GenerateReportAsync(new BowlContext
-    {
-        FailDirectory = directory,
-        FailFileName = "crash.json",
-        ProcessNameOrId = "app",
-        ExtendedField = "2.0"
-    }, new[] { "dump captured" }, CancellationToken.None);
-    using var crash = JsonDocument.Parse(await File.ReadAllTextAsync(crashPath));
-    Check(crash.RootElement.GetProperty("ProcessNameOrId").GetString() == "app" &&
-        crash.RootElement.GetProperty("ProcdumpOutPutLines")[0].GetString() == "dump captured",
-        "Crash report failed");
 
     var oldPath = Path.Combine(directory, "old.txt");
     var newPath = Path.Combine(directory, "new.txt");

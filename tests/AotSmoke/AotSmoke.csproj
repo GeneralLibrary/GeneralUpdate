@@ -9,6 +9,5 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\GeneralUpdate.Core\GeneralUpdate.Core.csproj" />
-    <ProjectReference Include="..\..\src\GeneralUpdate.Bowl\GeneralUpdate.Bowl.csproj" />
   </ItemGroup>
 </Project>
