@@ -16,12 +16,16 @@ public record DownloadAsset(
     string? FallbackFullUrl = null,
     string? FallbackFullHash = null,
     string? FallbackFullVersion = null,
+    string? FallbackFullPassword = null,
+    string? FallbackFullFormat = null,
     bool IsForcibly = false,
     bool IsFreeze = false,
     int RecordId = 0,
     int? AppType = null,
     string? AuthScheme = null,
     string? AuthToken = null,
+    string? Format = null,
+    string? Password = null,
     object? VersionContext = null
 )
 {

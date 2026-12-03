@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 
 ![](./imgs/LOGO白1.png)
@@ -133,6 +133,27 @@ trusted capability negotiation or explicit operator confirmation that the target
 supports the contract; a successful response is not proof because older servers may ignore
 unknown fields. The queue's local file order is not a server sequence or a causal order,
 and its file numbering can restart after the queue drains.
+
+
+## Package archive formats & passwords (v11)
+
+Update packages use [GeneralZip](https://github.com/GeneralLibrary/GeneralZip) — all of its
+formats are accepted end-to-end: zip, 7z, rar, tar, tar.gz, tar.bz2, gz, bz2, xz, zst, lz4,
+br, cpio, iso, cab. The server-sent per-package `format` field drives download naming and
+extraction; the bootstrap `Option.Format` is only the fallback for older servers.
+
+Support matrix:
+- **Managed formats** (zip/tar family/gz/bz2/cpio): available on every target framework.
+- **Native formats** (7z/rar/xz/zst/lz4/br/bzip2-write): require the bundled `generalzip_native`
+  runtime library, which is resolved automatically on modern .NET with a RID-specific publish.
+  On netstandard2.0/netfx consumers there is no runtimes graph — verify native loading before
+  using these formats there.
+- **Read-only formats** (rar/iso/cab) cannot be used to create packages; single-entry codecs
+  (gz/bz2/xz/zst/lz4/br) accept only a single-file source.
+- **Encrypted packages**: only zip (WinZip AES-256) and 7z honor passwords; other formats skip
+  the password. The version API returns the password encrypted (AES-256-GCM under an
+  AppKey-derived key); decryption requires **net8.0+** (no `AesGcm` on netstandard2.0).
+- Path-traversal ("zip slip") protection is built into GeneralZip's entry path resolver.
 
 ## 🙏 Thanks
 

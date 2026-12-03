@@ -103,16 +103,19 @@ public class OssDownloadSource : IDownloadSource
                     throw new InvalidOperationException(
                         $"Oss version '{v.PacketName ?? v.Version}' has no download URL.");
 
-                var zipName = $"{v.PacketName ?? v.Version}.zip";
-                if (!zipName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                    zipName += ".zip";
+                // Format is authoritative (defaults to ".zip" for older version JSON files);
+                // the file name carries the resolved extension.
+                var formatExtension = FormatExtensions.FromExtension(v.Format, Format.Zip).ToExtension();
+                var packetName = $"{v.PacketName ?? v.Version}{formatExtension}";
 
                 return new DownloadAsset(
-                    Name: zipName,
+                    Name: packetName,
                     Url: v.Url,
                     Size: 0,
                     SHA256: v.Hash,
-                    Version: v.Version ?? "0.0.0"
+                    Version: v.Version ?? "0.0.0",
+                    Format: formatExtension,
+                    Password: v.Password
                 );
             })
             .ToList()

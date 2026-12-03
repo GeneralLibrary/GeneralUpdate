@@ -65,16 +65,19 @@ public class CompressMiddleware : IMiddleware
             var appPath = context.Get<string>("SourcePath");
             var patchEnabled = context.Get<bool?>("PatchEnabled");
             var packageType = context.Get<int?>("PackageType");
+            // Optional — absent for older pipelines; ignored by non-encryptable formats.
+            var password = context.ContainsKey("Password") ? context.Get<string>("Password") : null;
 
             // Full packages (PackageType=2) are self-contained: decompress directly
             // to the install directory regardless of PatchEnabled.
             // Chain packages need patch processing: decompress to PatchPath.
             var isFullPackage = packageType == (int)PackageType.Full;
             var targetPath = (patchEnabled == false || isFullPackage) ? appPath : patchPath;
-            GeneralTracer.Info($"CompressMiddleware.InvokeAsync: decompressing package. Format={format}, Source={sourcePath}, Target={targetPath}, PatchEnabled={patchEnabled}");
+            // Password material must never appear in trace output.
+            GeneralTracer.Info($"CompressMiddleware.InvokeAsync: decompressing package. Format={format}, Source={sourcePath}, Target={targetPath}, PatchEnabled={patchEnabled}, Password={(string.IsNullOrEmpty(password) ? "none" : "(provided)")}");
             try
             {
-                CompressProvider.Decompress(format, sourcePath, targetPath, encoding);
+                CompressProvider.Decompress(format, sourcePath, targetPath, encoding, password);
                 GeneralTracer.Info("CompressMiddleware.InvokeAsync: decompression completed successfully.");
             }
             catch (System.Exception ex)

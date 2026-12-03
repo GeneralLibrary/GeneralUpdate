@@ -11,6 +11,7 @@ using GeneralUpdate.Core.Pipeline;
 using GeneralUpdate.Core.Configuration;
 using GeneralUpdate.Core.Utilities;
 using GeneralUpdate.Core.StartupHealth;
+using GeneralZip;
 
 using GeneralUpdate.Core.Hooks;
 using IUpdateReporter = GeneralUpdate.Core.Download.Reporting.IUpdateReporter;
@@ -237,13 +238,17 @@ namespace GeneralUpdate.Core.Strategy
                         // Rebuild pipeline context with the fallback full zip.
                         // CompressMiddleware will extract directly to SourcePath,
                         // and platform strategies skip PatchMiddleware for Full packages.
+                        // The fallback full package carries its own format/password metadata
+                        // (it is an independent server package and may differ from the chain's).
                         var fallbackContext = new PipelineContext();
+                        var fallbackFormat = FormatExtensions.FromExtension(version.FallbackFullFormat, _configinfo.Format);
                         var fallbackZipPath = Path.Combine(_configinfo.TempPath,
-                            $"{version.FallbackFullName}{_configinfo.Format.ToExtension()}");
+                            $"{version.FallbackFullName}{fallbackFormat.ToExtension()}");
                         fallbackContext.Add("ZipFilePath", fallbackZipPath);
                         fallbackContext.Add("Hash", version.FallbackFullHash);
-                        fallbackContext.Add("Format", _configinfo.Format);
+                        fallbackContext.Add("Format", fallbackFormat);
                         fallbackContext.Add("Encoding", _configinfo.Encoding);
+                        fallbackContext.Add("Password", ResolvePackagePassword(version.FallbackFullPassword, fallbackFormat));
                         fallbackContext.Add("SourcePath", ResolveTargetPath(version));
                         fallbackContext.Add("PatchPath", Path.Combine(patchRoot, "fallback"));
                         fallbackContext.Add("PatchEnabled", false);
@@ -391,13 +396,20 @@ namespace GeneralUpdate.Core.Strategy
         protected virtual PipelineContext CreatePipelineContext(VersionEntry version, string patchPath)
         {
             var context = new PipelineContext();
+            // The server-sent per-package format wins; the globally configured format
+            // (bootstrap Option.Format / IPC CompressFormat) is the fallback for older
+            // servers that do not populate VersionEntry.Format.
+            var format = FormatExtensions.FromExtension(version.Format, _configinfo.Format);
             // Common parameters
-            context.Add("ZipFilePath", Path.Combine(_configinfo.TempPath, $"{version.Name}{_configinfo.Format.ToExtension()}"));
+            context.Add("ZipFilePath", Path.Combine(_configinfo.TempPath, $"{version.Name}{format.ToExtension()}"));
             // Hash middleware
             context.Add("Hash", version.Hash);
             // Zip middleware
-            context.Add("Format", _configinfo.Format);
+            context.Add("Format", format);
             context.Add("Encoding", _configinfo.Encoding);
+            // Encrypted-package password: decrypted from the server-issued ciphertext.
+            // Null when the package is unencrypted or the format has no encryption support.
+            context.Add("Password", ResolvePackagePassword(version.Password, format));
             // Patch middleware
             // For Upgrade packages, apply to UpdatePath if configured; otherwise fall back to InstallPath
             var sourcePath = ResolveTargetPath(version);
@@ -412,6 +424,45 @@ namespace GeneralUpdate.Core.Strategy
             context.Add("DiffPipeline", DiffPipeline);
             
             return context;
+        }
+
+        /// <summary>
+        /// Resolves the plaintext archive password for a package. The server issues the
+        /// password AES-256-GCM-encrypted under this client's AppKey-derived key; it is
+        /// decrypted here with the configured <c>AppSecretKey</c>. Password material is
+        /// never traced. Returns null for unencrypted packages, and for formats without
+        /// encrypted-read capability the password is skipped (requirement: 不支持密码的
+        /// 压缩格式可跳过).
+        /// </summary>
+        private string? ResolvePackagePassword(string? encryptedPassword, Format format)
+        {
+            if (string.IsNullOrEmpty(encryptedPassword)) return null;
+
+#if NET8_0_OR_GREATER
+            var formatInfo = GeneralZip.GeneralZipFormatRegistry.Default.FindByName(format.ToFormatName())?.Info;
+            if (formatInfo != null && !formatInfo.CanReadEncrypted)
+            {
+                GeneralTracer.Info($"AbstractStrategy: format '{format.ToFormatName()}' does not support encryption; ignoring the package password.");
+                return null;
+            }
+
+            try
+            {
+                return Security.PackagePasswordCipher.Decrypt(encryptedPassword, _configinfo.AppSecretKey);
+            }
+            catch (Exception ex)
+            {
+                // Never include the ciphertext or plaintext in the trace/log output.
+                GeneralTracer.Error("AbstractStrategy: failed to decrypt the package password (mismatched AppSecretKey or tampered payload).");
+                throw new System.Security.Cryptography.CryptographicException(
+                    "Failed to decrypt the update package password. Ensure the configured AppSecretKey matches the server's AppKey for this client.", ex);
+            }
+#else
+            // netstandard2.0 has no AesGcm — the encrypted-password feature is not exposed
+            // there. The package will fail extraction with a clear PasswordRequiredException.
+            GeneralTracer.Warn("AbstractStrategy: an encrypted package password was received but password decryption requires a net8.0+ target; the password cannot be resolved on this framework.");
+            return null;
+#endif
         }
 
         /// <summary>
@@ -656,7 +707,8 @@ namespace GeneralUpdate.Core.Strategy
                 return;
             }
 
-            var zipPath = Path.Combine(_configinfo.TempPath, $"{version.Name}{_configinfo.Format.ToExtension()}");
+            var zipPath = Path.Combine(_configinfo.TempPath,
+                $"{version.Name}{FormatExtensions.FromExtension(version.Format, _configinfo.Format).ToExtension()}");
             try
             {
                 if (File.Exists(zipPath))

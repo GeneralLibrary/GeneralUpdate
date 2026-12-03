@@ -38,5 +38,19 @@ namespace GeneralUpdate.Core.Configuration
         /// </summary>
         [JsonPropertyName("Url")]
         public override string Url { get; set; }
+
+        /// <summary>
+        /// Update package archive extension (e.g. ".zip", ".7z", ".tar.gz"). Defaults to ".zip".
+        /// </summary>
+        [JsonPropertyName("Format")]
+        public string? Format { get; set; }
+
+        /// <summary>
+        /// Plaintext archive password (optional — the developer packages OSS archives
+        /// themselves, so no server round-trip is involved). Ignored by formats without
+        /// encryption support.
+        /// </summary>
+        [JsonPropertyName("Password")]
+        public string? Password { get; set; }
     }
 }

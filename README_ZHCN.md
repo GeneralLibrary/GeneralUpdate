@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 ![](./imgs/LOGO白1.png)
 
@@ -92,6 +92,24 @@ GeneralUpdate是一款基于.NET Standard2.0 Apache 2.0协议开源的跨平台�
 | 🔧 `generalupdate-advanced` | `/generalupdate-advanced` | 10+ 扩展点、IPC、Bowl、AOT |
 | 🩺 `generalupdate-troubleshoot` | `/generalupdate-troubleshoot` | 50+ 已知问题诊断 |
 
+
+
+## 压缩包格式与密码（v11）
+
+更新包基于 [GeneralZip](https://github.com/GeneralLibrary/GeneralZip)，其全部格式端到端可用：
+zip、7z、rar、tar、tar.gz、tar.bz2、gz、bz2、xz、zst、lz4、br、cpio、iso、cab。服务端逐包
+`format` 字段驱动下载命名与解压；引导配置 `Option.Format` 仅作旧服务器的兜底。
+
+支持矩阵：
+- **托管格式**（zip/tar 系/gz/bz2/cpio）：所有目标框架可用。
+- **原生格式**（7z/rar/xz/zst/lz4/br/bzip2 写侧）：依赖随包分发的 `generalzip_native` 原生库，
+  现代 .NET 按 RID 发布时自动解析。netstandard2.0/netfx 消费者没有 runtimes 图，使用前需实测
+  原生加载。
+- **只读格式**（rar/iso/cab）不能用于打包；单条目编解码格式（gz/bz2/xz/zst/lz4/br）仅接受
+  单文件源。
+- **加密包**：仅 zip（WinZip AES-256）与 7z 生效密码，其余格式自动跳过。验证接口返回的密码
+  为密文（AppKey 派生密钥 AES-256-GCM），解密需 **net8.0+**（netstandard2.0 无 `AesGcm`）。
+- Zip Slip（路径穿越）防护由 GeneralZip 条目路径解析器内置。
 
 ## 🙏 感谢
 

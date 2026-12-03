@@ -1,4 +1,4 @@
----
+﻿---
 sidebar_position: 4
 ---
 
@@ -54,8 +54,10 @@ sidebar_position: 4
 下载沿用 `HttpDownloadExecutor` 的全局认证和额外请求头；本地文件服务的租户包需要宿主
 配置 `X-Tenant-Id`，例如在 `UpdateRequest.CustomHeaders` 中配置。报告请求也使用这些头。
 这些配置是进程级的，宿主必须限制可信下载地址、隔离租户并避免向不可信 URL 泄露凭据；
-签名 OBS URL 不代表本地文件服务无需租户认证。消息内的 `Format` 不会自动改变客户端
-配置，宿主应确保包格式与配置的 `Option.Format` 一致。实际 HTTP/数据库链路仍需部署环境验证。
+签名 OBS URL 不代表本地文件服务无需租户认证。推送消息内的 `Format`（压缩格式扩展名）与
+`Password`（按客户端 AppKey 派生密钥加密的解压密码）会随包逐包下发，管道按包解析格式并解密
+密码，无需宿主保证与 `Option.Format` 一致（全局格式仅作旧服务器的兜底）。实际 HTTP/数据库
+链路仍需部署环境验证。
 
 ### 1.1 三层架构
 
@@ -637,9 +639,10 @@ protected override PipelineBuilder BuildPipeline(PipelineContext context)
 
 | Key | 写入者 | 消费者 | 说明 |
 |-----|--------|--------|------|
-| `ZipFilePath` | AbstractStrategy | HashMiddleware, CompressMiddleware | ZIP 完整路径 `TempPath/{name}.zip` |
+| `ZipFilePath` | AbstractStrategy | HashMiddleware, CompressMiddleware | 归档完整路径 `TempPath/{name}{ext}`（扩展名按该包的 Format 解析） |
 | `Hash` | AbstractStrategy | HashMiddleware | 预期的 SHA256 |
-| `Format` | AbstractStrategy | CompressMiddleware | 压缩格式（当前仅 Zip） |
+| `Format` | AbstractStrategy | CompressMiddleware | 压缩格式（GeneralZip 全格式：zip/7z/rar/tar/tar.gz/tar.bz2/gz/bz2/xz/zst/lz4/br/cpio/iso/cab；服务端逐包 format 字段优先，全局配置兜底） |
+| `Password` | AbstractStrategy | CompressMiddleware | 解压密码（可选）：服务端下发的 AppKey 派生密文经 PackagePasswordCipher 解密后的明文；不支持加密的格式自动跳过 |
 | `Encoding` | AbstractStrategy | CompressMiddleware | 文件编码 |
 | `SourcePath` | AbstractStrategy | CompressMiddleware, PatchMiddleware | 安装目录 |
 | `PatchPath` | AbstractStrategy | CompressMiddleware, PatchMiddleware | Chain 包临时解压目录 |
@@ -712,21 +715,22 @@ public async Task InvokeAsync(PipelineContext context)
     var patchEnabled = context.Get<bool>("PatchEnabled");
     var format = context.Get<Format>("Format");
     var encoding = context.Get<Encoding>("Encoding");
+    var password = context.ContainsKey("Password") ? context.Get<string>("Password") : null; // 可选
 
     if (packageType == (int)PackageType.Full)
     {
         // Full 包 → 直接解压到安装目录
-        CompressProvider.Decompress(zipPath, sourcePath, format, encoding);
+        CompressProvider.Decompress(format, zipPath, sourcePath, encoding, password);
     }
     else if (patchEnabled)
     {
         // Chain 包 + 启用补丁 → 解压到 PatchPath
-        CompressProvider.Decompress(zipPath, patchPath, format, encoding);
+        CompressProvider.Decompress(format, zipPath, patchPath, encoding, password);
     }
     else
     {
         // Chain 包 + 禁用补丁 → 降级为全量解压
-        CompressProvider.Decompress(zipPath, sourcePath, format, encoding);
+        CompressProvider.Decompress(format, zipPath, sourcePath, encoding, password);
     }
 }
 ```
@@ -1127,7 +1131,7 @@ public static void EncryptToFile(byte[] plainBytes, string filePath, byte[] key,
 | `TempPath` | `main_temp` 目录 | ZIP 文件所在目录 | 管道的 ZipFilePath |
 | `UpdatePath` | `_configInfo.UpdatePath` | Upgrade 程序所在目录 | 路径解析 |
 | `Encoding` | `_configInfo.Encoding` | 文件编码 | CompressMiddleware |
-| `CompressFormat` | `_configInfo.Format` | 压缩格式 | CompressMiddleware |
+| `CompressFormat` | `_configInfo.Format` | 全局压缩格式（旧服务器兜底；每包格式优先用 `UpdateVersions[].Format`） | CompressMiddleware |
 | `DownloadTimeOut` | `_configInfo.DownloadTimeOut` | 下载超时 | Orchestrator（预留） |
 | `BackupDirectory` | `_configInfo.BackupDirectory` | .backups 目录 | 日志/上报 |
 | `ReportUrl` | `_configInfo.ReportUrl` | 状态上报 URL | UpdateStrategy |

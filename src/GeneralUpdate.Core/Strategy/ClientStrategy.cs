@@ -518,10 +518,17 @@ public class ClientStrategy : IStrategy
             IsFreeze = a.IsFreeze,
             AppType = a.AppType,
             PackageType = a.PackageType,
+            // Per-package format and encrypted password flow to the upgrade process
+            // via the IPC contract (UpdateVersions is a List<VersionEntry>).
+            Format = a.VersionContext is VersionEntry sourceEntry ? sourceEntry.Format : a.Format,
+            Password = a.VersionContext is VersionEntry passwordEntry ? passwordEntry.Password : a.Password,
             UpdateLog = a.UpdateLog,
             FallbackFullName = a.FallbackFullName,
             FallbackFullUrl = a.FallbackFullUrl,
-            FallbackFullHash = a.FallbackFullHash
+            FallbackFullHash = a.FallbackFullHash,
+            FallbackFullVersion = a.FallbackFullVersion,
+            FallbackFullPassword = a.FallbackFullPassword,
+            FallbackFullFormat = a.FallbackFullFormat
         }).ToList();
 
         var versionResp = new VersionRespDTO
@@ -694,6 +701,8 @@ public class ClientStrategy : IStrategy
             await SafeOnDownloadCompletedAsync(hooksCtx, downloadReport).ConfigureAwait(false);
 
             // Build VersionEntry list with AppType preserved from server response.
+            // Per-package format/encrypted password come from the server entry; the
+            // upgrade process re-resolves them when building its pipeline contexts.
             var dVersions = plan.Assets.Select(a => new VersionEntry
             {
                 RecordId = a.RecordId,
@@ -701,13 +710,16 @@ public class ClientStrategy : IStrategy
                 Hash = a.SHA256,
                 Url = a.Url,
                 Version = a.Version,
-                Format = _configInfo.Format.ToExtension(),
+                Format = a.VersionContext is VersionEntry sourceEntry ? sourceEntry.Format : a.Format,
+                Password = a.VersionContext is VersionEntry passwordEntry ? passwordEntry.Password : a.Password,
                 AppType = a.AppType ?? (int)AppType.Client,
                 PackageType = a.PackageType,
                 FallbackFullName = a.FallbackFullName,
                 FallbackFullUrl = a.FallbackFullUrl,
                 FallbackFullHash = a.FallbackFullHash,
-                FallbackFullVersion = a.FallbackFullVersion
+                FallbackFullVersion = a.FallbackFullVersion,
+                FallbackFullPassword = a.FallbackFullPassword,
+                FallbackFullFormat = a.FallbackFullFormat
             }).ToList();
 
             var uVersions = dVersions.Where(v => v.AppType == (int)AppType.Upgrade).ToList();

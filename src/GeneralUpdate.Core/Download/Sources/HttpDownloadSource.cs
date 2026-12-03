@@ -183,6 +183,8 @@ public class HttpDownloadSource : Abstractions.IDownloadSource
             AppType: v.AppType,
             AuthScheme: v.AuthScheme,
             AuthToken: v.AuthToken,
+            Format: v.Format,
+            Password: v.Password,
             VersionContext: v
         )
         {
