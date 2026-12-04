@@ -65,6 +65,12 @@ public class ExtensionDTO
     public string? Hash { get; set; }
 
     /// <summary>
+    /// Optional RSA-SHA256 package signature (base64) over the package's SHA256 digest.
+    /// Verified by the host when a signing public key is configured.
+    /// </summary>
+    public string? Signature { get; set; }
+
+    /// <summary>
     /// Publisher identifier
     /// </summary>
     public string? Publisher { get; set; }

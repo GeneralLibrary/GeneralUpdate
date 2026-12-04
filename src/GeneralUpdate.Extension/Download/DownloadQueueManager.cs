@@ -25,12 +25,21 @@ public class DownloadQueueManager : IDownloadQueueManager
 {
     private readonly ConcurrentQueue<DownloadTask> _downloadQueue = new();
     private readonly ConcurrentDictionary<string, DownloadTask> _activeTasks = new();
-    private readonly object _lock = new();
     private readonly SemaphoreSlim _semaphore;
     private readonly int _maxConcurrentDownloads;
-    private bool _isProcessing;
+    private readonly TimeSpan _completedTaskRetention;
+    private readonly int _maxDownloadAttempts;
+    private readonly TimeSpan _retryDelay;
     private readonly CancellationTokenSource _disposalCts = new();
+    private readonly object _processingGate = new();
+    private bool _isProcessing;
     private bool _disposed;
+
+    /// <summary>Default retention period for completed tasks before they are removed from tracking.</summary>
+    public static readonly TimeSpan DefaultCompletedTaskRetention = TimeSpan.FromMinutes(5);
+
+    /// <summary>Default delay before a retry attempt (doubles per attempt, capped at 30s).</summary>
+    public static readonly TimeSpan DefaultRetryDelay = TimeSpan.FromSeconds(2);
 
     /// <inheritdoc/>
     public event EventHandler<DownloadTaskEventArgs>? DownloadStatusChanged;
@@ -42,29 +51,79 @@ public class DownloadQueueManager : IDownloadQueueManager
     /// Initialize download queue manager
     /// </summary>
     /// <param name="maxConcurrentDownloads">Maximum concurrent downloads</param>
-    public DownloadQueueManager(int maxConcurrentDownloads = 3)
+    /// <param name="completedTaskRetention">
+    /// How long completed tasks stay queryable via <see cref="GetTask"/> before automatic removal.
+    /// Pass <see cref="TimeSpan.Zero"/> to remove immediately on completion.
+    /// </param>
+    /// <param name="maxDownloadAttempts">
+    /// Total attempts per download before the task is marked failed. A retry resumes from the
+    /// partially downloaded file (HTTP Range), so it only re-fetches the missing bytes.
+    /// Default: 1 (no retry).
+    /// </param>
+    /// <param name="retryDelay">Base delay before retrying; doubles per attempt (capped at 30s).</param>
+    public DownloadQueueManager(
+        int maxConcurrentDownloads = 3,
+        TimeSpan? completedTaskRetention = null,
+        int maxDownloadAttempts = 1,
+        TimeSpan? retryDelay = null)
     {
         _maxConcurrentDownloads = maxConcurrentDownloads;
+        _completedTaskRetention = completedTaskRetention ?? DefaultCompletedTaskRetention;
+        _maxDownloadAttempts = Math.Max(1, maxDownloadAttempts);
+        _retryDelay = retryDelay ?? DefaultRetryDelay;
         _semaphore = new SemaphoreSlim(maxConcurrentDownloads, maxConcurrentDownloads);
-        GeneralTracer.Info($"DownloadQueueManager: initialized. MaxConcurrentDownloads={maxConcurrentDownloads}");
+        GeneralTracer.Info($"DownloadQueueManager: initialized. MaxConcurrentDownloads={maxConcurrentDownloads}, CompletedTaskRetention={_completedTaskRetention}, MaxDownloadAttempts={_maxDownloadAttempts}");
     }
 
     /// <inheritdoc/>
     public void Enqueue(DownloadTask task)
     {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(DownloadQueueManager));
+        }
+
         GeneralTracer.Info($"DownloadQueueManager.Enqueue: queuing extension download. ExtensionId={task.Extension.Id}, Name={task.Extension.Name}");
+
+        // Reject duplicate concurrent downloads for the same extension. Awaiting callers of the
+        // in-flight task should instead await that task's completion.
+        if (!_activeTasks.TryAdd(task.Extension.Id, task))
+        {
+            var existing = _activeTasks[task.Extension.Id];
+            if (existing.Status == ExtensionUpdateStatus.UpdateSuccessful ||
+                existing.Status == ExtensionUpdateStatus.UpdateFailed)
+            {
+                // Stale finished task still within its retention window — replace it.
+                _activeTasks[task.Extension.Id] = task;
+            }
+            else
+            {
+                GeneralTracer.Warn($"DownloadQueueManager.Enqueue: duplicate download rejected. ExtensionId={task.Extension.Id}");
+                throw new InvalidOperationException($"A download for extension '{task.Extension.Id}' is already in progress.");
+            }
+        }
+
         task.Status = ExtensionUpdateStatus.Queued;
         _downloadQueue.Enqueue(task);
-        
-        _activeTasks[task.Extension.Id] = task;
 
         OnDownloadStatusChanged(task);
 
-        if (!_isProcessing)
+        TryStartProcessing();
+    }
+
+    /// <summary>
+    /// Starts the processing loop unless another thread already started it.
+    /// Uses a gate + queue-empty recheck so an enqueue racing with loop exit cannot strand a task.
+    /// </summary>
+    private void TryStartProcessing()
+    {
+        lock (_processingGate)
         {
-            GeneralTracer.Info("DownloadQueueManager.Enqueue: starting queue processing.");
-            _ = ProcessQueueAsync();
+            if (_isProcessing) return;
+            _isProcessing = true;
         }
+
+        _ = ProcessQueueAsync();
     }
 
     /// <inheritdoc/>
@@ -89,6 +148,12 @@ public class DownloadQueueManager : IDownloadQueueManager
     }
 
     /// <inheritdoc/>
+    public void RemoveTask(string extensionId)
+    {
+        _activeTasks.TryRemove(extensionId, out _);
+    }
+
+    /// <inheritdoc/>
     public List<DownloadTask> GetActiveTasks()
     {
         return _activeTasks.Values.ToList();
@@ -96,7 +161,6 @@ public class DownloadQueueManager : IDownloadQueueManager
 
     private async Task ProcessQueueAsync()
     {
-        _isProcessing = true;
         GeneralTracer.Info("DownloadQueueManager.ProcessQueueAsync: processing download queue.");
 
         try
@@ -105,14 +169,35 @@ public class DownloadQueueManager : IDownloadQueueManager
             {
                 if (!_downloadQueue.TryDequeue(out var task))
                 {
-                    GeneralTracer.Info("DownloadQueueManager.ProcessQueueAsync: queue is empty, stopping processing.");
-                    break;
+                    // Close the gate, then re-check the queue: an Enqueue between the failed
+                    // dequeue and the flag reset may have arrived and would otherwise be stranded.
+                    lock (_processingGate)
+                    {
+                        if (_downloadQueue.IsEmpty)
+                        {
+                            _isProcessing = false;
+                            GeneralTracer.Info("DownloadQueueManager.ProcessQueueAsync: queue is empty, stopping processing.");
+                            return;
+                        }
+                    }
                 }
 
                 if (task != null)
                 {
                     GeneralTracer.Debug($"DownloadQueueManager.ProcessQueueAsync: dequeued task for ExtensionId={task.Extension.Id}, waiting for semaphore slot.");
-                    await _semaphore.WaitAsync();
+                    try
+                    {
+                        await _semaphore.WaitAsync(_disposalCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Disposal while queued — surface cancellation to awaiters.
+                        task.Status = ExtensionUpdateStatus.UpdateFailed;
+                        task.ErrorMessage = "Download cancelled (queue disposed).";
+                        OnDownloadStatusChanged(task);
+                        task.Completion.TrySetResult(false);
+                        continue;
+                    }
                     _ = ProcessTaskAsync(task);
                 }
             }
@@ -123,10 +208,12 @@ public class DownloadQueueManager : IDownloadQueueManager
             // semaphore during shutdown) would vanish into an unobserved task and the
             // queue would silently stop processing.
             GeneralTracer.Error("DownloadQueueManager.ProcessQueueAsync: queue processing stopped by an unexpected error.", ex);
-        }
-        finally
-        {
-            _isProcessing = false;
+            lock (_processingGate)
+            {
+                _isProcessing = false;
+            }
+            // Restart processing if tasks arrived while the loop was dying.
+            TryStartProcessing();
         }
     }
 
@@ -147,15 +234,40 @@ public class DownloadQueueManager : IDownloadQueueManager
                     OnDownloadStatusChanged(task);
                 });
 
-                var success = await DownloadHandler(
-                    task.Extension.Id,
-                    task.SavePath,
-                    progress,
-                    task.CancellationTokenSource.Token);
-
-                if (!success)
+                // Retry loop: transient network/server failures get another chance; each retry
+                // resumes from the partial file, so only the missing bytes are re-fetched.
+                for (var attempt = 1; ; attempt++)
                 {
-                    throw new InvalidOperationException($"Download failed for extension {task.Extension.Id}");
+                    try
+                    {
+                        var success = await DownloadHandler(
+                            task.Extension.Id,
+                            task.SavePath,
+                            progress,
+                            task.CancellationTokenSource.Token);
+
+                        if (!success)
+                        {
+                            throw new InvalidOperationException($"Download failed for extension {task.Extension.Id}");
+                        }
+
+                        break;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (attempt >= _maxDownloadAttempts)
+                        {
+                            throw;
+                        }
+
+                        var delay = TimeSpan.FromTicks(Math.Min(_retryDelay.Ticks * (long)Math.Pow(2, attempt - 1), TimeSpan.FromSeconds(30).Ticks));
+                        GeneralTracer.Warn($"DownloadQueueManager.ProcessTaskAsync: attempt {attempt}/{_maxDownloadAttempts} failed ({ex.Message}); retrying in {delay.TotalSeconds:0.#}s. ExtensionId={task.Extension.Id}");
+                        await Task.Delay(delay, task.CancellationTokenSource.Token);
+                    }
                 }
             }
             else
@@ -167,6 +279,7 @@ public class DownloadQueueManager : IDownloadQueueManager
             task.Status = ExtensionUpdateStatus.UpdateSuccessful;
             task.Progress = 100;
             OnDownloadStatusChanged(task);
+            task.Completion.TrySetResult(true);
             GeneralTracer.Info($"DownloadQueueManager.ProcessTaskAsync: download completed. ExtensionId={task.Extension.Id}");
         }
         catch (OperationCanceledException)
@@ -174,6 +287,7 @@ public class DownloadQueueManager : IDownloadQueueManager
             task.Status = ExtensionUpdateStatus.UpdateFailed;
             task.ErrorMessage = "Download cancelled";
             OnDownloadStatusChanged(task);
+            task.Completion.TrySetResult(false);
             GeneralTracer.Warn($"DownloadQueueManager.ProcessTaskAsync: download cancelled. ExtensionId={task.Extension.Id}");
         }
         catch (Exception ex)
@@ -181,6 +295,7 @@ public class DownloadQueueManager : IDownloadQueueManager
             task.Status = ExtensionUpdateStatus.UpdateFailed;
             task.ErrorMessage = ex.Message;
             OnDownloadStatusChanged(task);
+            task.Completion.TrySetResult(false);
             GeneralTracer.Error($"DownloadQueueManager.ProcessTaskAsync: download failed. ExtensionId={task.Extension.Id}", ex);
         }
         finally
@@ -190,13 +305,17 @@ public class DownloadQueueManager : IDownloadQueueManager
             {
                 // Dispose() raced with the in-flight task — nothing left to release.
             }
-            
-            if (task.Status == ExtensionUpdateStatus.UpdateSuccessful ||
-                task.Status == ExtensionUpdateStatus.UpdateFailed)
+
+            if (_completedTaskRetention <= TimeSpan.Zero)
             {
-                // Schedule cleanup after a delay to allow status checking
-                // Use the disposal cancellation token to ensure cleanup on disposal
-                _ = Task.Delay(TimeSpan.FromMinutes(5), _disposalCts.Token)
+                _activeTasks.TryRemove(task.Extension.Id, out _);
+            }
+            else
+            {
+                // Schedule cleanup after the configured retention so status can still be polled.
+                // The disposal token cancels pending cleanups on Dispose.
+                var retention = _completedTaskRetention;
+                _ = Task.Delay(retention, _disposalCts.Token)
                     .ContinueWith(t =>
                     {
                         if (!t.IsCanceled)
@@ -236,18 +355,20 @@ public class DownloadQueueManager : IDownloadQueueManager
         // Cancel all pending cleanup tasks
         _disposalCts.Cancel();
 
+        // Fail any task still queued so awaiters of DownloadTask.Completion do not hang.
+        while (_downloadQueue.TryDequeue(out var queuedTask))
+        {
+            queuedTask.Status = ExtensionUpdateStatus.UpdateFailed;
+            queuedTask.ErrorMessage = "Download cancelled (queue disposed).";
+            queuedTask.Completion.TrySetResult(false);
+        }
+
         // Cancel all active download tasks
         foreach (var task in _activeTasks.Values)
         {
             task.CancellationTokenSource.Cancel();
         }
         _activeTasks.Clear();
-        
-        // Clear queue by dequeuing all items
-        while (_downloadQueue.TryDequeue(out _))
-        {
-            // Just dequeue to clear
-        }
 
         _semaphore.Dispose();
         _disposalCts.Dispose();

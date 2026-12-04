@@ -5,7 +5,7 @@ using System;
 using System.IO;
 using System.Linq;
 
-namespace GeneralUpdate.Extension.Examples;
+namespace GeneralUpdate.Extension.Samples;
 
 /// <summary>
 /// Example demonstrating the use of ExtensionCatalog for managing installed extensions.

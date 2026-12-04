@@ -4,7 +4,7 @@ using GeneralUpdate.Extension.Download;
 using System;
 using System.Threading.Tasks;
 
-namespace GeneralUpdate.Extension.Examples;
+namespace GeneralUpdate.Extension.Samples;
 
 /// <summary>
 /// Example demonstrating the use of DownloadQueueManager for managing extension downloads.

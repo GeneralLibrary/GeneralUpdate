@@ -27,4 +27,11 @@ public class HttpResponseDTO<T>
     /// Error code if applicable
     /// </summary>
     public string? Code { get; set; }
+
+    /// <summary>
+    /// Raw HTTP status code of the response, when the response came from an HTTP transport.
+    /// Not part of the wire contract (never serialized).
+    /// </summary>
+    [Newtonsoft.Json.JsonIgnore]
+    public int? StatusCode { get; set; }
 }

@@ -3,7 +3,7 @@ using GeneralUpdate.Extension.Common.Models;
 using GeneralUpdate.Extension.Compatibility;
 using System;
 
-namespace GeneralUpdate.Extension.Examples;
+namespace GeneralUpdate.Extension.Samples;
 
 /// <summary>
 /// Example demonstrating the use of PlatformMatcher for checking platform compatibility.

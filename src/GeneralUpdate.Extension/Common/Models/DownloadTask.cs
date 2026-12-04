@@ -1,11 +1,6 @@
 using GeneralUpdate.Extension.Common.Enums;
-
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using System.IO;
 
 namespace GeneralUpdate.Extension.Common.Models;
 
@@ -43,4 +38,11 @@ public class DownloadTask
     /// Cancellation token source
     /// </summary>
     public CancellationTokenSource CancellationTokenSource { get; set; } = new();
+
+    /// <summary>
+    /// Completion signal: set to true when the download finished successfully, false when it
+    /// failed or was cancelled. Callers can await this to wait for queue-processed downloads.
+    /// </summary>
+    public TaskCompletionSource<bool> Completion { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 }

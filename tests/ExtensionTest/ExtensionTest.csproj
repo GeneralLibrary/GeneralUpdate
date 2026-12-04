@@ -13,14 +13,24 @@
         <PackageReference Include="xunit"/>
         <PackageReference Include="xunit.runner.visualstudio"/>
         <PackageReference Include="Moq"/>
+        <PackageReference Include="Microsoft.Extensions.Logging.Abstractions"/>
     </ItemGroup>
 
     <ItemGroup>
         <Using Include="Xunit"/>
     </ItemGroup>
 
+    <!-- The nested sample-extension project is built separately; exclude it from this project's globs. -->
+    <ItemGroup>
+        <Compile Remove="TestExtensionSample/**/*.cs" />
+        <EmbeddedResource Remove="TestExtensionSample/**" />
+        <None Remove="TestExtensionSample/**" />
+    </ItemGroup>
+
     <ItemGroup>
         <ProjectReference Include="..\..\src\GeneralUpdate.Extension\GeneralUpdate.Extension.csproj" />
+        <ProjectReference Include="..\..\src\GeneralUpdate.Extension.Loader\GeneralUpdate.Extension.Loader.csproj" />
+        <ProjectReference Include="TestExtensionSample\TestExtensionSample.csproj" />
     </ItemGroup>
 
 </Project>

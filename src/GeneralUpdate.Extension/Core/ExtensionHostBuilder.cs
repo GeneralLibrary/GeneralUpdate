@@ -109,7 +109,8 @@ public class ExtensionHostBuilder
             if (_serviceFactory != null)
                 _services.AddSingleton(_serviceFactory.CreateDownloadQueueManager());
             else
-                _services.AddSingleton<IDownloadQueueManager, DownloadQueueManager>();
+                _services.AddSingleton<IDownloadQueueManager>(_ =>
+                    new DownloadQueueManager(3, completedTaskRetention: null, maxDownloadAttempts: _options.DownloadRetryAttempts));
         }
 
         if (!_services.Any(sd => sd.ServiceType == typeof(IPlatformMatcher)))
@@ -129,7 +130,12 @@ public class ExtensionHostBuilder
         
         var catalogPath = _options.CatalogPath ?? _options.ExtensionsDirectory;
         if (!_services.Any(sd => sd.ServiceType == typeof(IExtensionCatalog)))
-            _services.AddSingleton<IExtensionCatalog>(sp => new ExtensionCatalog(catalogPath));
+            _services.AddSingleton<IExtensionCatalog>(sp => new ExtensionCatalog(catalogPath, _options.SideBySideVersions));
+
+        // Extension loader (registry-only by default; use the GeneralUpdate.Extension.Loader
+        // package + .ConfigureServices to plug in AssemblyLoadContext-based loading)
+        if (!_services.Any(sd => sd.ServiceType == typeof(IExtensionLoader)))
+            _services.AddSingleton<IExtensionLoader, RegistryExtensionLoader>();
         
         if (!_services.Any(sd => sd.ServiceType == typeof(IDependencyResolver)))
         {

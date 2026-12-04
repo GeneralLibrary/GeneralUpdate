@@ -5,7 +5,7 @@ using GeneralUpdate.Extension.Core;
 using System;
 using System.Threading.Tasks;
 
-namespace GeneralUpdate.Extension.Examples;
+namespace GeneralUpdate.Extension.Samples;
 
 /// <summary>
 /// Example demonstrating core extension operations including querying, updating, and managing installed extensions.
