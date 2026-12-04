@@ -375,6 +375,14 @@ namespace GeneralUpdate.Differential.Differ
                         int oldPosition = 0;
                         int newPosition = 0;
 
+                        // The footer doubles as the seek-semantics discriminator. Footer-bearing
+                        // patches use upstream BSDIFF (ctrl[2] jumps to this tuple's diff base,
+                        // applied before the read); footer-less legacy patches were written by the
+                        // previous generator, which expressed ctrl[2] relative to the position
+                        // AFTER this tuple's diff read — so for those, ctrl[2] is applied at the
+                        // end of the tuple, exactly like the original implementation.
+                        bool seekBeforeRead = formatInfo.Footer != null;
+
                         while (newPosition < newSize)
                         {
                             // Cancellation checkpoint per control tuple: chunk granularity without
@@ -395,13 +403,16 @@ namespace GeneralUpdate.Differential.Differ
                                 throw new PatchFormatException(
                                     $"Corrupt patch: diff block length {control[0]} exceeds maximum supported size ({int.MaxValue}).");
 
-                            // Upstream BSDIFF semantics: ctrl[2] is applied BEFORE the diff read —
-                            // it jumps from the previous tuple's diff end to this tuple's diff base.
-                            var newOldPosition = oldPosition + control[2];
-                            if (newOldPosition > int.MaxValue || newOldPosition < 0)
-                                throw new PatchFormatException(
-                                    $"Corrupt patch: seek offset overflows int: {newOldPosition}.");
-                            oldPosition = (int)newOldPosition;
+                            if (seekBeforeRead)
+                            {
+                                // Upstream BSDIFF semantics: ctrl[2] is applied BEFORE the diff read —
+                                // it jumps from the previous tuple's diff end to this tuple's diff base.
+                                var seekAhead = oldPosition + control[2];
+                                if (seekAhead > int.MaxValue || seekAhead < 0)
+                                    throw new PatchFormatException(
+                                        $"Corrupt patch: seek offset overflows int: {seekAhead}.");
+                                oldPosition = (int)seekAhead;
+                            }
 
                             // Seek old file to the position that the new data is diffed against
                             input.Position = oldPosition;
@@ -451,6 +462,15 @@ namespace GeneralUpdate.Differential.Differ
                                 bytesToCopy -= actualBytesToCopy;
                             }
 
+                            if (!seekBeforeRead)
+                            {
+                                // Legacy semantics: ctrl[2] jumps relative to this tuple's diff end.
+                                var seekAfter = oldPosition + control[2];
+                                if (seekAfter > int.MaxValue || seekAfter < 0)
+                                    throw new PatchFormatException(
+                                        $"Corrupt patch: seek offset overflows int: {seekAfter}.");
+                                oldPosition = (int)seekAfter;
+                            }
                         }
                     }
                 }
