@@ -90,14 +90,17 @@ namespace GeneralUpdate.Differential.Formats
             long length = ReadInt64(StreamReadBytes(stream, 8), 0);
             byte[] patchHash = BsdiffFormat.ReadExactly(stream, 32);
             byte[] targetHash = BsdiffFormat.ReadExactly(stream, 32);
-            byte flags = (byte)stream.ReadByte();
-            return (Encoding.UTF8.GetString(path), offset, length, patchHash, targetHash, flags);
+            int flagsByte = stream.ReadByte();
+            if (flagsByte < 0)
+                throw new PatchFormatException("Corrupt bundle: truncated entry flags.");
+            return (Encoding.UTF8.GetString(path), offset, length, patchHash, targetHash, (byte)flagsByte);
         }
 
         /// <summary>Appends the SHA256 of everything written so far in <paramref name="hashState"/>.</summary>
         internal static void WriteFooter(Stream output, SHA256 hashState)
         {
-            output.Write(hashState.Hash, 0, 32);
+            byte[] hash = hashState.Hash ?? throw new InvalidOperationException("Bundle hash state was not finalized.");
+            output.Write(hash, 0, 32);
         }
 
         /// <summary>Reads and validates the 32-byte bundle footer against the streamed content hash.</summary>
@@ -105,7 +108,7 @@ namespace GeneralUpdate.Differential.Formats
         {
             stream.Seek(contentLength, SeekOrigin.Begin);
             byte[] expected = BsdiffFormat.ReadExactly(stream, FooterSize);
-            byte[] actual = hashState.Hash;
+            byte[] actual = hashState.Hash ?? throw new PatchFormatException("Corrupt bundle: hash state not finalized.");
             for (int i = 0; i < 32; i++)
             {
                 if (expected[i] != actual[i])
@@ -152,14 +155,6 @@ namespace GeneralUpdate.Differential.Formats
             for (int i = 0; i < 8; i++)
                 v |= (long)(ulong)buffer[offset + i] << (8 * i);
             return v;
-        }
-
-        private static byte[] StreamReadByte(Stream stream)
-        {
-            int b = stream.ReadByte();
-            if (b < 0)
-                throw new PatchFormatException("Corrupt bundle: unexpected end of entry table.");
-            return new[] { (byte)b };
         }
 
         private static byte[] StreamReadBytes(Stream stream, int count)

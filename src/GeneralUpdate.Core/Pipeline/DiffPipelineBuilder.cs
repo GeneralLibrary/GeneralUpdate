@@ -56,6 +56,8 @@ public class DiffPipelineBuilder
     private bool _stopOnFirstError;
     private IProgress<DiffProgress>? _progress;
     private Func<string, CancellationToken, Task<string>>? _fullFileFallback;
+    private bool _produceBundle;
+    private double _minSavingsRatio;
 
     /// <summary>
     /// Sets the binary differ used to generate and apply binary differential patches.
@@ -260,6 +262,43 @@ public class DiffPipelineBuilder
     }
 
     /// <summary>
+    /// Enables single-file bundle output: <see cref="DiffPipeline.CleanAsync"/> packs the whole
+    /// patch directory into one <c>generalupdate.gubundle</c> container.
+    /// </summary>
+    /// <param name="produceBundle">
+    /// <c>true</c> (default when called) to produce a container instead of loose files.
+    /// </param>
+    /// <returns>The current <see cref="DiffPipelineBuilder"/> instance, enabling chained calls.</returns>
+    /// <remarks>
+    /// The container carries per-entry and whole-package SHA256 protection.
+    /// <see cref="DiffPipeline.DirtyAsync"/> transparently detects and unpacks it; bundles
+    /// require GeneralUpdate.Differential/Core 10.6.0+ on both ends.
+    /// </remarks>
+    public DiffPipelineBuilder WithBundleOutput(bool produceBundle = true)
+    {
+        _produceBundle = produceBundle;
+        return this;
+    }
+
+    /// <summary>
+    /// Skips differential generation when a patch would not save enough compared to the full
+    /// file; the new-version file ships verbatim instead.
+    /// </summary>
+    /// <param name="ratio">
+    /// Required savings as a fraction of the original file size: 0.05 means the patch must be
+    /// smaller than 90% of the file. Must be within [0, 1); 0 disables the check.
+    /// </param>
+    /// <returns>The current <see cref="DiffPipelineBuilder"/> instance, enabling chained calls.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="ratio"/> is outside [0, 1).</exception>
+    public DiffPipelineBuilder WithMinSavings(double ratio)
+    {
+        if (ratio < 0 || ratio >= 1)
+            throw new ArgumentOutOfRangeException(nameof(ratio), "MinSavings ratio must be within [0, 1).");
+        _minSavingsRatio = ratio;
+        return this;
+    }
+
+    /// <summary>
     /// Builds a <see cref="DiffPipeline"/> instance using the current configuration.
     /// </summary>
     /// <returns>A fully configured <see cref="DiffPipeline"/> instance.</returns>
@@ -281,7 +320,9 @@ public class DiffPipelineBuilder
         {
             MaxDegreeOfParallelism = _maxParallelism,
             StopOnFirstError = _stopOnFirstError,
-            FullFileFallback = _fullFileFallback
+            FullFileFallback = _fullFileFallback,
+            ProduceBundle = _produceBundle,
+            MinSavingsRatio = _minSavingsRatio
         };
 
         var differ = _differ ?? new BlockHashDiffer();

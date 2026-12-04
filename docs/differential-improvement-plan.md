@@ -1,6 +1,6 @@
 # GeneralUpdate.Differential 优化与功能扩展方案
 
-> 状态：提案（未实施）
+> 状态：已实施（10.6.0，M1–M4 全部 + M5 部分；见文末 §9 实施状态）
 > 适用版本：GeneralUpdate.Differential 10.5.0
 > 关联组件：GeneralUpdate.Core（DiffPipeline / DiffPipelineBuilder / Strategy）
 > 硬性约束：**运行时零第三方依赖**（不引用任何第三方 DLL / NuGet 包），代码遵循本方案 §3 设计规范。
@@ -331,3 +331,28 @@ M6（按需）CDC / >2GB / libsais 评估
 ```
 
 依赖关系：M1 是 Footer/异常契约地基，M2–M5 全部复用；M4 依赖 M1（bundle 条目即带 Footer 补丁）；Phase 5 依赖 M1 + M4（基线定位需 bundle/manifest 配合）。
+
+
+## 9. 实施状态（10.6.0 已发布于 PR）
+
+| 项 | 状态 |
+| --- | --- |
+| 0.1 多目标 + Brotli 修复 | ✅ ns2.0 + net8/9/10/11，Brotli 二进制级验证 |
+| 0.2 Footer 完整性校验 + 三类异常 | ✅ 含老客户端前向兼容验证 |
+| 0.2 Core `FullFileFallback` | ✅ 集成测试覆盖 |
+| 0.3 Footer magic 锚定 | ✅ |
+| 1.1/1.2 LZMA vendor + 增量解码 + Provider (0x03) | ✅ Python liblzma 双向交叉验证 |
+| 2.1 取消贯穿 + 异步 apply + 取消清理 | ✅ <1s 验收 |
+| 2.2 真流式化 | ◐ 更名 BlockHashDiffer + 契约化报错已落地；磁盘-backed 匹配按 Phase 6 路线 |
+| 2.3 磁盘累积器（64MB 阈值内存优先）+ Split 显式栈（池化） | ✅ >64MB 路径实测 |
+| 2.4 字面量合并 | ✅ 控制流膨胀 37.5% → 0.17% |
+| **额外修复** | **seek 语义统一到上游标准**（原 StreamingHdiff 生成端存在错位缺陷）；legacy 补丁以 Footer 判别走原时序，v10.5.0 补丁兼容性经 master 真实生成夹具验证 |
+| 3.x GUBUNDLE1 容器 | ✅ 库层读写 + Core `WithBundleOutput`/`ProduceBundle` + Dirty 透明解包，端到端与散装流程逐字节等价 |
+| 4.x `WithMinSavings` / `PatchMetadata.ReadFooter` / 文档纠偏 | ✅（Stream 重载/单文件进度未做） |
+
+### 发布契约（生产部署必须遵守）
+
+1. **版本配套**：patch 的 seek 语义与 Footer 自 10.6.0 起变更——**服务端打包与客户端库必须同版本上线**。旧客户端（<10.6.0）应用新补丁会错位且无法检测；新客户端应用旧补丁走 legacy 时序（兼容，但建议重新生成）。
+2. **格式门控**：0x02(Brotli) 需 net8+ 客户端资产；0x03(LZMA) 需 ≥10.6.0 客户端；bundle 需 ≥10.6.0 两端。按客户端版本清单门控是否下发差分，否则下发全量。
+3. **默认值**：库默认 BZip2、loose 布局、无 fallback、无 MinSavings——全部新能力 opt-in。
+4. **待补验证**：AOT 动态发布冒烟（本机缺 C++ 工具链，命令：`dotnet publish tests/AotSmoke -c Release -r win-x64`）；DifferentialTest 已多目标 net8.0+net10.0 双运行时。

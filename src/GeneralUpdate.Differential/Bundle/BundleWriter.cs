@@ -27,7 +27,7 @@ namespace GeneralUpdate.Differential
     {
         private sealed class PendingEntry
         {
-            public string RelativePath;
+            public string RelativePath = string.Empty;
             public long Offset;
             public long Length;
             public byte[] PatchHash = new byte[32];
@@ -84,6 +84,7 @@ namespace GeneralUpdate.Differential
                 throw new ArgumentException("Bundle relative paths use forward slashes: '" + relativePath + "'.", nameof(relativePath));
             if (!isRaw && !IsValidSha256Hex(targetSha256))
                 throw new ArgumentException("A patch entry requires the 64-hex-char target SHA256.", nameof(targetSha256));
+            var targetHashHex = targetSha256; // non-null when isRaw is false (validated above)
 
             byte[] patchHash;
             long written;
@@ -102,7 +103,7 @@ namespace GeneralUpdate.Differential
                         written += read;
                     }
                     sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-                    patchHash = sha.Hash;
+                    patchHash = sha.Hash!;
                 }
 
                 var entry = new PendingEntry
@@ -117,7 +118,7 @@ namespace GeneralUpdate.Differential
                 if (!isRaw)
                 {
                     for (int i = 0; i < 32; i++)
-                        entry.TargetHash[i] = Convert.ToByte(targetSha256.Substring(i * 2, 2), 16);
+                        entry.TargetHash[i] = Convert.ToByte(targetHashHex!.Substring(i * 2, 2), 16);
                 }
 
                 _scratchLength += written;
