@@ -1,4 +1,6 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 using GeneralUpdate.Core.Differential;
 using GeneralUpdate.Core.Models;
 using GeneralUpdate.Differential.Abstractions;
@@ -18,7 +20,7 @@ namespace GeneralUpdate.Core.Pipeline;
 /// <para>
 /// Default configuration:
 /// <list type="bullet">
-///   <item><description>Binary differ: <see cref="StreamingHdiffDiffer"/></description></item>
+///   <item><description>Binary differ: <see cref="BlockHashDiffer"/></description></item>
 ///   <item><description>Clean matcher: <see cref="DefaultCleanMatcher"/></description></item>
 ///   <item><description>Dirty matcher: <see cref="DefaultDirtyMatcher"/></description></item>
 ///   <item><description>Maximum parallelism: 2</description></item>
@@ -29,7 +31,7 @@ namespace GeneralUpdate.Core.Pipeline;
 /// Usage example:
 /// <code>
 /// var pipeline = new DiffPipelineBuilder()
-///     .UseDiffer(new StreamingHdiffDiffer())
+///     .UseDiffer(new BlockHashDiffer())
 ///     .UseCleanMatcher(new DefaultCleanMatcher())
 ///     .UseDirtyMatcher(new DefaultDirtyMatcher())
 ///     .WithParallelism(4)
@@ -53,6 +55,7 @@ public class DiffPipelineBuilder
     private int _maxParallelism = 2;
     private bool _stopOnFirstError;
     private IProgress<DiffProgress>? _progress;
+    private Func<string, CancellationToken, Task<string>>? _fullFileFallback;
 
     /// <summary>
     /// Sets the binary differ used to generate and apply binary differential patches.
@@ -61,8 +64,8 @@ public class DiffPipelineBuilder
     /// <returns>The current <see cref="DiffPipelineBuilder"/> instance, enabling chained calls.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="differ"/> is <c>null</c>.</exception>
     /// <remarks>
-    /// If this method is not called, <see cref="StreamingHdiffDiffer"/> is used by default.
-    /// <see cref="StreamingHdiffDiffer"/> is based on the HDiffPatch algorithm and offers good compression
+    /// If this method is not called, <see cref="BlockHashDiffer"/> is used by default.
+    /// <see cref="BlockHashDiffer"/> is based on the HDiffPatch algorithm and offers good compression
     /// ratios and performance. Custom binary differ algorithms can be used by implementing the
     /// <see cref="IBinaryDiffer"/> interface.
     /// </remarks>
@@ -217,6 +220,46 @@ public class DiffPipelineBuilder
     }
 
     /// <summary>
+    /// Sets the full-file fallback callback used when a patch fails an integrity check during
+    /// <see cref="DiffPipeline.DirtyAsync"/>.
+    /// </summary>
+    /// <param name="fallback">
+    /// A delegate receiving the target file path relative to the application directory and returning
+    /// the local path of a freshly downloaded full copy of that file. Must not be <c>null</c>.
+    /// </param>
+    /// <returns>The current <see cref="DiffPipelineBuilder"/> instance, enabling chained calls.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="fallback"/> is <c>null</c>.</exception>
+    /// <remarks>
+    /// <para>
+    /// Patches embed SHA256 hashes of the base file they were generated against and of the file they
+    /// must produce. When application reveals a mismatch (<see cref="GeneralUpdate.Differential.PatchBaseMismatchException"/>),
+    /// the produced file fails verification (<see cref="GeneralUpdate.Differential.PatchVerificationException"/>),
+    /// or the patch is corrupt (<see cref="GeneralUpdate.Differential.PatchFormatException"/>), the pipeline calls
+    /// this callback with the relative path so the caller can download the full file and complete the
+    /// update from that copy.
+    /// </para>
+    /// <para>
+    /// If this method is not called, verification failures propagate to the caller unchanged.
+    /// Example:
+    /// <code>
+    /// var pipeline = new DiffPipelineBuilder()
+    ///     .WithFullFileFallback(async (relativePath, ct) =&gt;
+    ///     {
+    ///         var localPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(relativePath));
+    ///         await http.DownloadFileAsync(fullFileUrlBase + relativePath, localPath, ct);
+    ///         return localPath;
+    ///     })
+    ///     .Build();
+    /// </code>
+    /// </para>
+    /// </remarks>
+    public DiffPipelineBuilder WithFullFileFallback(Func<string, CancellationToken, Task<string>> fallback)
+    {
+        _fullFileFallback = fallback ?? throw new ArgumentNullException(nameof(fallback));
+        return this;
+    }
+
+    /// <summary>
     /// Builds a <see cref="DiffPipeline"/> instance using the current configuration.
     /// </summary>
     /// <returns>A fully configured <see cref="DiffPipeline"/> instance.</returns>
@@ -224,7 +267,7 @@ public class DiffPipelineBuilder
     /// <para>
     /// This method packages all configured parameters into a <see cref="DiffPipelineOptions"/> instance,
     /// fills in default values for any parameters not explicitly set (e.g., the binary differ defaults to
-    /// <see cref="StreamingHdiffDiffer"/>), creates a new <see cref="DiffPipeline"/> instance, and returns it.
+    /// <see cref="BlockHashDiffer"/>), creates a new <see cref="DiffPipeline"/> instance, and returns it.
     /// </para>
     /// <para>
     /// The built pipeline can be used for generating patches (<see cref="DiffPipeline.CleanAsync"/>) or
@@ -237,10 +280,11 @@ public class DiffPipelineBuilder
         var options = new DiffPipelineOptions
         {
             MaxDegreeOfParallelism = _maxParallelism,
-            StopOnFirstError = _stopOnFirstError
+            StopOnFirstError = _stopOnFirstError,
+            FullFileFallback = _fullFileFallback
         };
 
-        var differ = _differ ?? new StreamingHdiffDiffer();
+        var differ = _differ ?? new BlockHashDiffer();
         return new DiffPipeline(options, differ, _cleanMatcher, _dirtyMatcher, _progress);
     }
 }

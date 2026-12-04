@@ -10,6 +10,7 @@ using GeneralUpdate.Core.FileSystem;
 using GeneralUpdate.Core.HashAlgorithms;
 using GeneralUpdate.Core.JsonContext;
 using GeneralUpdate.Core.Models;
+using GeneralUpdate.Differential;
 using GeneralUpdate.Differential.Abstractions;
 using GeneralUpdate.Differential.Differ;
 
@@ -81,15 +82,15 @@ public class DiffPipeline
 
     /// <summary>
     /// Initializes a new pipeline instance with default options, default binary differ
-    /// (<see cref="StreamingHdiffDiffer"/>), and default matchers.
+    /// (<see cref="BlockHashDiffer"/>), and default matchers.
     /// </summary>
     /// <remarks>
     /// This constructor is suitable for most scenarios and requires no additional configuration.
     /// The default parallelism is 2 (via <see cref="DiffPipelineOptions"/> defaults),
-    /// and the default binary differ is <see cref="StreamingHdiffDiffer"/>.
+    /// and the default binary differ is <see cref="BlockHashDiffer"/>.
     /// </remarks>
     public DiffPipeline()
-        : this(new DiffPipelineOptions(), new StreamingHdiffDiffer(), null, null, null)
+        : this(new DiffPipelineOptions(), new BlockHashDiffer(), null, null, null)
     {
     }
 
@@ -102,7 +103,7 @@ public class DiffPipeline
     /// the default binary differ algorithm.
     /// </remarks>
     public DiffPipeline(DiffPipelineOptions options)
-        : this(options, new StreamingHdiffDiffer(), null, null, null)
+        : this(options, new BlockHashDiffer(), null, null, null)
     {
     }
 
@@ -361,7 +362,7 @@ public class DiffPipeline
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await ApplyPatch(pair.OldFile.FullName, pair.PatchFile.FullName, cancellationToken);
+                await ApplyPatch(appPath, pair.OldFile.FullName, pair.PatchFile.FullName, cancellationToken);
 
                 int done = Interlocked.Increment(ref completed);
                 reporter?.Report(new DiffProgress(done, total, pair.OldFile.Name));
@@ -391,6 +392,7 @@ public class DiffPipeline
     /// <summary>
     /// Safely applies a single patch file to the corresponding application file using a temporary file strategy.
     /// </summary>
+    /// <param name="appPath">The application installation directory containing <paramref name="appFilePath"/> (used to compute the relative path passed to the fallback callback).</param>
     /// <param name="appFilePath">The full path to the application file to update.</param>
     /// <param name="patchFilePath">The full path to the patch file.</param>
     /// <param name="ct">The cancellation token.</param>
@@ -403,8 +405,10 @@ public class DiffPipeline
     ///         (file name format: <c>{randomFileName}_{originalFileName}</c>).</description></item>
     ///   <item><description>Calls <see cref="IBinaryDiffer.DirtyAsync"/> to apply the patch to the original file,
     ///         writing output to the temporary file.</description></item>
-    ///   <item><description>If the patch application succeeds, deletes the original file and moves the temporary
-    ///         file to the original file location.</description></item>
+    ///   <item><description>If the patch fails an integrity check (see <see cref="PatchException"/>) and
+    ///         <see cref="DiffPipelineOptions.FullFileFallback"/> is configured, the full file is obtained via
+    ///         the callback and written to the temporary file instead; otherwise the exception propagates.</description></item>
+    ///   <item><description>If the temporary file exists, atomically replaces the original file with it.</description></item>
     /// </list>
     /// </para>
     /// <para>
@@ -412,7 +416,7 @@ public class DiffPipeline
     /// patch application, the original file is not corrupted or lost.
     /// </para>
     /// </remarks>
-    private async Task ApplyPatch(string appFilePath, string patchFilePath, CancellationToken ct)
+    private async Task ApplyPatch(string appPath, string appFilePath, string patchFilePath, CancellationToken ct)
     {
         if (!File.Exists(appFilePath) || !File.Exists(patchFilePath)) return;
 
@@ -422,7 +426,25 @@ public class DiffPipeline
 
         try
         {
-            await _binaryDiffer.DirtyAsync(appFilePath, tempPath, patchFilePath, ct);
+            try
+            {
+                await _binaryDiffer.DirtyAsync(appFilePath, tempPath, patchFilePath, ct);
+            }
+            catch (PatchException ex) when (_options.FullFileFallback != null)
+            {
+                // The patch (or the local base file) failed an integrity check — applying it any
+                // further would leave a corrupt file. Degrade to the full file supplied by the
+                // caller; the original file is still untouched at this point.
+                var relativePath = GetAppRelativePath(appPath, appFilePath);
+                GeneralTracer.Warn(
+                    $"DiffPipeline: patch for '{relativePath}' failed integrity verification ({ex.GetType().Name}); " +
+                    "falling back to the full file.");
+                var fullFilePath = await _options.FullFileFallback(relativePath, ct);
+                if (string.IsNullOrWhiteSpace(fullFilePath) || !File.Exists(fullFilePath))
+                    throw new InvalidOperationException(
+                        $"Full-file fallback returned no usable file for '{relativePath}'.", ex);
+                File.Copy(fullFilePath, tempPath, overwrite: true);
+            }
 
             if (File.Exists(tempPath))
             {
@@ -460,6 +482,25 @@ public class DiffPipeline
             try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best-effort cleanup */ }
             throw;
         }
+    }
+
+    /// <summary>
+    /// Computes the application-relative path for a file, with forward-slash separators and no URL
+    /// escaping on every target framework — the stable contract passed to
+    /// <see cref="DiffPipelineOptions.FullFileFallback"/> (directly usable as a URL fragment).
+    /// </summary>
+    private static string GetAppRelativePath(string appPath, string appFilePath)
+    {
+#if NET6_0_OR_GREATER
+        var relative = Path.GetRelativePath(appPath, appFilePath);
+#else
+        string rootPath = appPath;
+        if (!rootPath.EndsWith("/") && !rootPath.EndsWith("\\"))
+            rootPath += "/";
+        var relative = Uri.UnescapeDataString(
+            new Uri(rootPath).MakeRelativeUri(new Uri(appFilePath)).ToString());
+#endif
+        return relative.Replace('\\', '/');
     }
 
     /// <summary>

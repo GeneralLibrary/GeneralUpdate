@@ -1,3 +1,4 @@
+#nullable disable
 namespace GeneralUpdate.Differential.Binary
 {
     internal sealed class BZip2Constants

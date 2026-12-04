@@ -1,3 +1,7 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
 namespace GeneralUpdate.Core.Pipeline;
 
 /// <summary>
@@ -87,4 +91,30 @@ public sealed class DiffPipelineOptions
     /// </para>
     /// </remarks>
     public long MaxInputFileSize { get; set; } = 0;
+
+    /// <summary>
+    /// Gets or sets the callback used to recover from patch verification failures by downloading
+    /// the full file.
+    /// </summary>
+    /// <value>
+    /// A delegate receiving the target file path <em>relative to the application directory</em>
+    /// and returning the local path of a freshly downloaded full copy of that file, or <c>null</c>
+    /// (default) to disable fallback and let patch failures propagate to the caller.
+    /// </value>
+    /// <remarks>
+    /// <para>
+    /// When a patch fails any integrity check — the local base file does not match the hash the
+    /// patch was generated against (<see cref="GeneralUpdate.Differential.PatchBaseMismatchException"/>),
+    /// the produced file fails verification
+    /// (<see cref="GeneralUpdate.Differential.PatchVerificationException"/>), or the patch itself is
+    /// corrupt (<see cref="GeneralUpdate.Differential.PatchFormatException"/>) — applying it further
+    /// would leave a corrupt file. With this delegate configured, the pipeline downloads the full
+    /// file via the callback and completes the update from that copy instead.
+    /// </para>
+    /// <para>
+    /// The callback owns the download (and may throw to abort the update); the pipeline never
+    /// resolves URLs itself, keeping the pipeline independent of any download implementation.
+    /// </para>
+    /// </remarks>
+    public Func<string, CancellationToken, Task<string>>? FullFileFallback { get; set; }
 }

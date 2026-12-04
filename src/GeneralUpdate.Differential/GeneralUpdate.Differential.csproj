@@ -18,7 +18,11 @@
     <PackageReleaseNotes>10.5.0: StreamingHdiffDiffer with Brotli compression, DiffPipeline with parallel processing, thread-safe BsdiffDiffer, and pluggable matcher architecture.</PackageReleaseNotes>
     <!-- NU5017: suppress "no dependencies nor content" for pure-library packages -->
     <NoPackageAnalysis>true</NoPackageAnalysis>
-    <TargetFrameworks>netstandard2.0;</TargetFrameworks>
+    <!-- Align with GeneralUpdate.Core target frameworks. netstandard2.0 keeps legacy consumers working
+         (no BCL Brotli there); net8.0+ enables the Brotli compression provider via #if NET6_0_OR_GREATER. -->
+    <TargetFrameworks>netstandard2.0;net8.0;net9.0;net10.0;net11.0;</TargetFrameworks>
+    <IsAotCompatible Condition="'$(TargetFramework)' != 'netstandard2.0'">true</IsAotCompatible>
+    <EnableTrimAnalyzer Condition="'$(TargetFramework)' != 'netstandard2.0'">true</EnableTrimAnalyzer>
   </PropertyGroup>
   <ItemGroup>
     <None Include="../../imgs/GeneralUpdate.ico">
