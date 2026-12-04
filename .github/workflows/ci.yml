@@ -36,6 +36,7 @@ jobs:
         run: |
           dotnet test tests/CoreTest/CoreTest.csproj -c Release --no-build --filter "FullyQualifiedName!~ConfiginfoBuilderTests"
           dotnet test tests/DifferentialTest/DifferentialTest.csproj -c Release --no-build
+          dotnet test tests/DrivelutionTest/DrivelutionTest.csproj -c Release --no-build --filter "FullyQualifiedName!~Acceptance"
 
   aot-verify:
     strategy:

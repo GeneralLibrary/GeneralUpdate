@@ -15,7 +15,8 @@ public class CommandRunner : ICommandRunner
     public async Task<CommandResult> RunAsync(
         string command,
         string[] arguments,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
     {
         var psi = new ProcessStartInfo
         {
@@ -34,18 +35,21 @@ public class CommandRunner : ICommandRunner
 
         using var process = new Process { StartInfo = psi };
 
+        // stdout/stderr events arrive on separate thread-pool threads; guard all appends
+        // (StringBuilder is not thread-safe).
+        var outputLock = new object();
         var stdout = new StringBuilder();
         var stderr = new StringBuilder();
 
         process.OutputDataReceived += (_, e) =>
         {
-            if (e.Data is not null)
-                stdout.AppendLine(e.Data);
+            if (e.Data is null) return;
+            lock (outputLock) stdout.AppendLine(e.Data);
         };
         process.ErrorDataReceived += (_, e) =>
         {
-            if (e.Data is not null)
-                stderr.AppendLine(e.Data);
+            if (e.Data is null) return;
+            lock (outputLock) stderr.AppendLine(e.Data);
         };
 
         if (!process.Start())
@@ -54,13 +58,37 @@ public class CommandRunner : ICommandRunner
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
+        using var timeoutCts = timeout is { TotalMilliseconds: > 0 }
+            ? new CancellationTokenSource(timeout.Value)
+            : null;
+        using var linkedCts = timeoutCts is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token)
+            : null;
+        var waitToken = linkedCts?.Token ?? cancellationToken;
+
         // Ensure the process is killed if the caller cancels the wait
-        await using (cancellationToken.Register(() =>
+        await using (waitToken.Register(() =>
         {
             try { process.Kill(entireProcessTree: true); } catch { /* already exited */ }
         }))
         {
-            await process.WaitForExitAsync(cancellationToken);
+            try
+            {
+                await process.WaitForExitAsync(waitToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // Distinguish user cancellation from per-command timeout.
+                if (timeoutCts is not null && timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                    var seconds = timeout?.TotalSeconds ?? 0;
+                    GeneralTracer.Warn($"CommandRunner: command '{command}' timed out after {seconds:F0}s (process tree killed).");
+                    throw new TimeoutException(
+                        $"Command '{command}' timed out after {seconds:F0} seconds.");
+                }
+
+                throw;
+            }
         }
 
         // The kill-vs-exit observation is racy: WaitForExitAsync can return normally
@@ -68,11 +96,18 @@ public class CommandRunner : ICommandRunner
         // means "preempted" — surface it as OperationCanceledException deterministically.
         cancellationToken.ThrowIfCancellationRequested();
 
+        string outText, errText;
+        lock (outputLock)
+        {
+            outText = stdout.ToString();
+            errText = stderr.ToString();
+        }
+
         return new CommandResult
         {
             ExitCode = process.ExitCode,
-            StandardOutput = stdout.ToString(),
-            StandardError = stderr.ToString()
+            StandardOutput = outText,
+            StandardError = errText
         };
     }
 
@@ -80,15 +115,18 @@ public class CommandRunner : ICommandRunner
     public async Task<CommandResult> RunOrThrowAsync(
         string command,
         string[] arguments,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
     {
-        var result = await RunAsync(command, arguments, cancellationToken);
+        var result = await RunAsync(command, arguments, cancellationToken, timeout);
 
         if (!result.Success)
         {
-            throw new InvalidOperationException(
-                $"Command '{command}' failed with exit code {result.ExitCode}. " +
-                $"Error: {result.StandardError.Trim()}");
+            throw new CommandExecutionException(
+                command,
+                result.ExitCode,
+                result.StandardOutput,
+                result.StandardError);
         }
 
         return result;

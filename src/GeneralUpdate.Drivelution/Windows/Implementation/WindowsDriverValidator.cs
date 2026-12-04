@@ -57,13 +57,14 @@ public class WindowsDriverValidator : IDriverValidator
     public async Task<bool> ValidateSignatureAsync(
         string filePath,
         IEnumerable<string> trustedPublishers,
+        IEnumerable<string>? trustedThumbprints = null,
         CancellationToken cancellationToken = default)
     {
         GeneralTracer.Info($"Validating driver signature: {filePath}");
 
         try
         {
-            var isValid = await WindowsSignatureHelper.ValidateAuthenticodeSignatureAsync(filePath, trustedPublishers);
+            var isValid = await WindowsSignatureHelper.ValidateAuthenticodeSignatureAsync(filePath, trustedPublishers, trustedThumbprints);
 
             if (isValid)
             {

@@ -1,7 +1,9 @@
 using System.Runtime.Versioning;
 using GeneralUpdate.Drivelution;
 using GeneralUpdate.Drivelution.Abstractions;
+using GeneralUpdate.Drivelution.Abstractions.Configuration;
 using GeneralUpdate.Drivelution.Abstractions.Models;
+using GeneralUpdate.Drivelution.Core.Execution;
 using GeneralUpdate.Drivelution.Core.Utilities;
 using GeneralUpdate.Drivelution.Linux.Helpers;
 
@@ -14,8 +16,23 @@ namespace GeneralUpdate.Drivelution.Linux.Implementation;
 [SupportedOSPlatform("linux")]
 public class LinuxDriverValidator : IDriverValidator
 {
+    private readonly ICommandRunner _commandRunner;
+    private readonly DrivelutionOptions? _options;
+
     public LinuxDriverValidator()
+        : this(new CommandRunner())
     {
+    }
+
+    /// <summary>
+    /// Initializes a new validator with a command runner and optional options.
+    /// Options' <see cref="DrivelutionOptions.TrustedGpgKeys"/> are merged with per-driver
+    /// trusted publishers during signature validation.
+    /// </summary>
+    public LinuxDriverValidator(ICommandRunner commandRunner, DrivelutionOptions? options = null)
+    {
+        _commandRunner = commandRunner ?? throw new ArgumentNullException(nameof(commandRunner));
+        _options = options;
     }
 
     /// <inheritdoc/>
@@ -32,8 +49,17 @@ public class LinuxDriverValidator : IDriverValidator
     public async Task<bool> ValidateSignatureAsync(
         string filePath,
         IEnumerable<string> trustedPublishers,
+        IEnumerable<string>? trustedThumbprints = null,
         CancellationToken cancellationToken = default)
     {
+        // The certificate-thumbprint concept is Windows-only; on Linux the trusted GPG entries
+        // from options are merged with the per-driver publishers.
+        var trustedKeys = trustedPublishers
+            .Concat(_options?.TrustedGpgKeys ?? Enumerable.Empty<string>())
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .Distinct()
+            .ToList();
+
         // Check for GPG signature file
         var signaturePath = filePath + ".sig";
         if (!File.Exists(signaturePath))
@@ -43,11 +69,12 @@ public class LinuxDriverValidator : IDriverValidator
 
         if (File.Exists(signaturePath))
         {
-            return await LinuxSignatureHelper.ValidateGpgSignatureAsync(filePath, signaturePath, trustedPublishers);
+            return await LinuxSignatureHelper.ValidateGpgSignatureAsync(
+                _commandRunner, filePath, signaturePath, trustedKeys, cancellationToken);
         }
 
         GeneralTracer.Warn($"No signature file found for: {filePath}");
-        return !trustedPublishers.Any(); // If no trusted publishers specified, accept unsigned
+        return trustedKeys.Count == 0; // If no trusted publishers specified, accept unsigned
     }
 
     /// <inheritdoc/>

@@ -31,7 +31,7 @@ public class LinuxGeneralDrivelutionTests
                 It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
         _validatorMock.Setup(v => v.ValidateSignatureAsync(
-                It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
+                It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<IEnumerable<string>?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
         _validatorMock.Setup(v => v.ValidateCompatibilityAsync(
                 It.IsAny<DriverInfo>(), It.IsAny<CancellationToken>()))

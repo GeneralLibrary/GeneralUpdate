@@ -1,9 +1,15 @@
 using GeneralUpdate.Drivelution.Core.Pipeline;
+using GeneralUpdate.Drivelution.Core.Execution;
+using GeneralUpdate.Drivelution.Abstractions.Configuration;
+using GeneralUpdate.Drivelution.Abstractions.Models;
 
 namespace DrivelutionTest.Pipeline;
 
 public class RetryPolicyTests
 {
+    private static CommandExecutionException TransientError(int attempt) =>
+        new("cmd", 1, string.Empty, $"Attempt {attempt}");
+
     [Fact]
     public void Default_HasExpectedValues()
     {
@@ -26,7 +32,7 @@ public class RetryPolicyTests
     {
         var policy = RetryPolicy.Default;
         int attempts = 0;
-        
+
         var result = await policy.ExecuteAsync(async ct =>
         {
             attempts++;
@@ -39,7 +45,7 @@ public class RetryPolicyTests
     }
 
     [Fact]
-    public async Task ExecuteAsync_RetriesOnFailure()
+    public async Task ExecuteAsync_RetriesOnTransientFailure()
     {
         var policy = new RetryPolicy(2, TimeSpan.FromMilliseconds(10));
         int attempts = 0;
@@ -48,13 +54,53 @@ public class RetryPolicyTests
         {
             attempts++;
             if (attempts < 3)
-                throw new InvalidOperationException($"Attempt {attempts}");
+                throw TransientError(attempts);
             await Task.CompletedTask;
             return "success";
         });
 
         Assert.Equal("success", result);
         Assert.Equal(3, attempts);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_DoesNotRetryDeterministicFailure()
+    {
+        var policy = new RetryPolicy(3, TimeSpan.FromMilliseconds(10));
+        int attempts = 0;
+
+        // Validation failures are deterministic and must not be retried.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            policy.ExecuteAsync<int>(async ct =>
+            {
+                attempts++;
+                await Task.CompletedTask;
+                throw new InvalidOperationException("deterministic");
+            }));
+
+        Assert.Equal(1, attempts);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_CustomPredicate_Wins()
+    {
+        var policy = new RetryPolicy(
+            2,
+            TimeSpan.FromMilliseconds(10),
+            shouldRetry: ex => ex is InvalidOperationException);
+        int attempts = 0;
+
+        var result = await policy.ExecuteAsync(async ct =>
+        {
+            attempts++;
+            if (attempts < 2)
+                throw new InvalidOperationException("retry-me-per-custom-predicate");
+            await Task.CompletedTask;
+            return "ok";
+        });
+
+        Assert.Equal("ok", result);
+        Assert.Equal(2, attempts);
     }
 
     [Fact]
@@ -118,7 +164,7 @@ public class RetryPolicyTests
     [Fact]
     public void FromOptions_UsesConfiguredValues()
     {
-        var options = new GeneralUpdate.Drivelution.Abstractions.Configuration.DrivelutionOptions
+        var options = new DrivelutionOptions
         {
             DefaultRetryCount = 5,
             DefaultRetryIntervalSeconds = 10,
@@ -129,5 +175,63 @@ public class RetryPolicyTests
         Assert.Equal(5, policy.MaxRetries);
         Assert.Equal(TimeSpan.FromSeconds(10), policy.Delay);
         Assert.True(policy.UseExponentialBackoff);
+    }
+
+    [Fact]
+    public void FromStrategy_StrategyValuesWinOverOptions()
+    {
+        var options = new DrivelutionOptions
+        {
+            DefaultRetryCount = 5,
+            DefaultRetryIntervalSeconds = 10
+        };
+        var strategy = new UpdateStrategy { RetryCount = 1, RetryIntervalSeconds = 2 };
+
+        var policy = RetryPolicy.FromStrategy(strategy, options);
+
+        Assert.Equal(1, policy.MaxRetries);
+        Assert.Equal(TimeSpan.FromSeconds(2), policy.Delay);
+    }
+
+    [Fact]
+    public void FromStrategy_ZeroStrategyValues_FallBackToOptions()
+    {
+        var options = new DrivelutionOptions
+        {
+            DefaultRetryCount = 5,
+            DefaultRetryIntervalSeconds = 10
+        };
+        var strategy = new UpdateStrategy { RetryCount = 0, RetryIntervalSeconds = 0 };
+
+        var policy = RetryPolicy.FromStrategy(strategy, options);
+
+        Assert.Equal(5, policy.MaxRetries);
+        Assert.Equal(TimeSpan.FromSeconds(10), policy.Delay);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ExponentialBackoff_WithJitter()
+    {
+        var options = new DrivelutionOptions
+        {
+            DefaultRetryCount = 2,
+            DefaultRetryIntervalSeconds = 1,
+            UseExponentialBackoff = true,
+            UseRetryJitter = true
+        };
+        var policy = RetryPolicy.FromOptions(options);
+
+        int attempts = 0;
+        var result = await policy.ExecuteAsync(async ct =>
+        {
+            attempts++;
+            if (attempts < 3)
+                throw TransientError(attempts);
+            await Task.CompletedTask;
+            return "ok";
+        });
+
+        Assert.Equal("ok", result);
+        Assert.Equal(3, attempts);
     }
 }

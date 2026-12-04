@@ -3,13 +3,17 @@ using GeneralUpdate.Drivelution.Abstractions;
 using GeneralUpdate.Drivelution.Abstractions.Configuration;
 using GeneralUpdate.Drivelution.Abstractions.Exceptions;
 using GeneralUpdate.Drivelution.Abstractions.Models;
+using GeneralUpdate.Drivelution.Core.Execution;
+using GeneralUpdate.Drivelution.Core.Utilities;
 
 namespace GeneralUpdate.Drivelution.Core.Pipeline;
 
 /// <summary>
 /// Abstract base class for platform-specific driver updaters.
-/// Provides the unified update pipeline with retry, timeout, progress reporting, and automatic rollback.
-/// Subclasses only need to implement <see cref="InstallCoreAsync"/>.
+/// Provides the unified update pipeline with download, version check, retry, timeout, progress
+/// reporting, automatic rollback, restart orchestration, and backup maintenance.
+/// Subclasses implement <see cref="InstallCoreAsync"/>, <see cref="GetInstalledDriversAsync"/>
+/// and optionally override verify/backup/rollback hooks.
 /// </summary>
 public abstract class BaseDriverUpdater : IGeneralDrivelution
 {
@@ -23,8 +27,15 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
     /// </summary>
     protected readonly IDriverBackup _backup;
 
-    private readonly DrivelutionOptions _options;
-    private readonly RetryPolicy _retryPolicy;
+    /// <summary>
+    /// Resolved configuration options (never null).
+    /// </summary>
+    protected readonly DrivelutionOptions _options;
+
+    /// <summary>
+    /// Optional network downloader (required only when DownloadUrl is used).
+    /// </summary>
+    protected readonly INetworkDownloader? _downloader;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BaseDriverUpdater"/> class.
@@ -32,18 +43,29 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
     /// <param name="validator">Driver validator for integrity, signature, and compatibility checks.</param>
     /// <param name="backup">Driver backup manager.</param>
     /// <param name="options">Configuration options (optional).</param>
+    /// <param name="downloader">Network downloader for DownloadUrl scenarios (optional).</param>
     protected BaseDriverUpdater(
         IDriverValidator validator,
         IDriverBackup backup,
-        DrivelutionOptions? options = null)
+        DrivelutionOptions? options = null,
+        INetworkDownloader? downloader = null)
     {
         _validator = validator ?? throw new ArgumentNullException(nameof(validator));
         _backup = backup ?? throw new ArgumentNullException(nameof(backup));
         _options = options ?? new DrivelutionOptions();
-        _retryPolicy = RetryPolicy.FromOptions(_options);
+        _downloader = downloader;
     }
 
     // ─── IGeneralDrivelution Implementation ────────────────────────────
+
+    /// <inheritdoc/>
+    public event Action<string>? OnStepStarted;
+
+    /// <inheritdoc/>
+    public event Action<string>? OnStepCompleted;
+
+    /// <inheritdoc/>
+    public event Action<UpdateResult>? OnUpdateCompleted;
 
     /// <inheritdoc/>
     public async Task<UpdateResult> UpdateAsync(
@@ -55,36 +77,58 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
         var result = new UpdateResult
         {
             StartTime = DateTime.UtcNow,
-            Status = UpdateStatus.NotStarted
+            Status = UpdateStatus.NotStarted,
+            IsDryRun = strategy.DryRun
         };
 
         result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Starting driver update for {driverInfo.Name} v{driverInfo.Version}");
 
-        var context = new PipelineContext(driverInfo, strategy, result);
+        var context = new PipelineContext(driverInfo, strategy, result, _options, progress)
+        {
+            BackupInstalledDriverHook = (driver, dir, ct) => TryBackupInstalledDriverAsync(driver, dir, ct)
+        };
 
-        // Linked token: user cancellation + timeout
+        // Timeout: strategy wins, otherwise options default.
         var timeoutSeconds = strategy.TimeoutSeconds > 0
             ? strategy.TimeoutSeconds
             : _options.DefaultTimeoutSeconds;
 
         using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken, timeoutCts.Token);
+
+        // ForceUpdate: the user cancellation token is deliberately not linked — timeout still applies.
+        var honorUserCancellation = !strategy.ForceUpdate;
+        using var linkedCts = honorUserCancellation
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token)
+            : CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token);
+
+        if (strategy.ForceUpdate && cancellationToken.IsCancellationRequested)
+        {
+            // Already cancelled before the run started — respect it, nothing has happened yet.
+            result.Success = false;
+            result.Status = UpdateStatus.Cancelled;
+            result.Error = BuildCancelError(timeoutSeconds);
+            result.EndTime = DateTime.UtcNow;
+            return result;
+        }
+
+        // Per-call retry policy: strategy values win, options provide defaults.
+        var retryPolicy = RetryPolicy.FromStrategy(strategy, _options);
 
         int stepCount = 0;
         try
         {
             GeneralTracer.Info($"Starting driver update: {driverInfo.Name} v{driverInfo.Version} " +
-                              $"(timeout={timeoutSeconds}s, retries={_retryPolicy.MaxRetries})");
+                              $"(timeout={timeoutSeconds}s, retries={retryPolicy.MaxRetries}, mode={strategy.Mode}, dryRun={strategy.DryRun})");
 
             var steps = GetPipelineSteps(strategy)
                 .Where(s => s.ShouldExecute(context))
                 .ToList();
             stepCount = steps.Count;
-
             var totalSteps = stepCount;
             int stepIndex = 0;
+            int executedSteps = 0;
             PipelineResult? lastStepResult = null;
+            var skipped = false;
 
             foreach (var step in steps)
             {
@@ -95,7 +139,7 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                 {
                     CurrentStatus = UpdateStatus.Updating,
                     StepName = step.StepName,
-                    Percentage = (int)((float)(stepIndex - 1) / totalSteps * 100),
+                    Percentage = (int)((float)(stepIndex - 1) / Math.Max(totalSteps, 1) * 100),
                     Message = $"Running: {step.StepName}",
                     StepIndex = stepIndex - 1,
                     TotalSteps = totalSteps
@@ -104,26 +148,40 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                 // Execute step with retry on transient failures
                 try
                 {
-                    lastStepResult = await _retryPolicy.ExecuteAsync(
+                    lastStepResult = await retryPolicy.ExecuteAsync(
                         ct => step.ExecuteAsync(context, ct),
                         linkedCts.Token);
                 }
                 catch (OperationCanceledException)
                 {
+                    var userCancelled = honorUserCancellation && cancellationToken.IsCancellationRequested;
                     result.Success = false;
-                    result.Status = UpdateStatus.Failed;
-                    result.Error = new ErrorInfo
+                    result.Status = userCancelled ? UpdateStatus.Cancelled : UpdateStatus.Failed;
+
+                    if (userCancelled)
                     {
-                        Type = ErrorType.Timeout,
-                        Code = "ERR_TIMEOUT",
-                        Message = $"Driver update timed out after {timeoutSeconds} seconds.",
-                        CanRetry = true,
-                        Timestamp = DateTime.UtcNow
-                    };
-                    result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] TIMEOUT: operation exceeded {timeoutSeconds}s");
+                        result.Error = BuildCancelError(timeoutSeconds);
+                        result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] CANCELLED by user at step '{step.StepName}'");
+                        GeneralTracer.Info($"Driver update cancelled by user: {driverInfo.Name}");
+                    }
+                    else
+                    {
+                        result.Error = BuildTimeoutError(timeoutSeconds);
+                        result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] TIMEOUT: operation exceeded {timeoutSeconds}s");
+                        GeneralTracer.Error($"Driver update timed out: {driverInfo.Name}");
+                    }
+
                     result.EndTime = DateTime.UtcNow;
-                    GeneralTracer.Error($"Driver update timed out: {driverInfo.Name}");
                     return result;
+                }
+
+                executedSteps++;
+
+                if (lastStepResult.Skipped)
+                {
+                    skipped = true;
+                    result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] SKIPPED at step '{step.StepName}': {lastStepResult.ErrorMessage}");
+                    break;
                 }
 
                 if (!lastStepResult.Success)
@@ -136,14 +194,46 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                 OnStepCompleted?.Invoke(step.StepName);
             }
 
-            // Check if all steps passed
-            if (lastStepResult?.Success == true)
+            if (skipped)
             {
                 result.Success = true;
-                result.Status = UpdateStatus.Succeeded;
+                result.Status = UpdateStatus.Skipped;
+                result.Message = lastStepResult?.ErrorMessage ?? "Update skipped";
+                result.InstalledVersion = driverInfo.Version;
+                GeneralTracer.Info($"Driver update skipped: {driverInfo.Name}. {result.Message}");
+            }
+            else if (executedSteps == 0)
+            {
+                // No steps ran at all (e.g. everything filtered) — nothing happened.
+                result.Success = true;
+                result.Status = strategy.DryRun
+                    ? UpdateStatus.DryRunCompleted
+                    : UpdateStatus.Succeeded;
+                result.Message = "No pipeline steps were executed";
+            }
+            else if (lastStepResult?.Success == true)
+            {
+                result.Success = true;
+                result.InstalledVersion = driverInfo.Version;
                 result.Message = "Driver update completed successfully";
                 result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Update completed successfully");
                 GeneralTracer.Info($"Driver update completed successfully: {driverInfo.Name}");
+
+                if (strategy.DryRun)
+                {
+                    result.Status = UpdateStatus.DryRunCompleted;
+                    result.Message = "Dry run completed - no changes were made";
+                    result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Dry run completed - no changes were made");
+                }
+                else
+                {
+                    result.RestartRequired = GetRestartRequired(context) || strategy.RestartMode == RestartMode.Immediate;
+
+                    await HandleRestartAsync(strategy, result);
+                    await CleanupBackupsAsync(context, result);
+
+                    result.Status = result.RestartRequired ? UpdateStatus.RestartRequired : UpdateStatus.Succeeded;
+                }
             }
             else
             {
@@ -163,22 +253,26 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                     };
                 }
 
-                // Attempt rollback if backup exists
+                // Attempt rollback (real restore) if a backup exists.
                 var backupPath = result.BackupPath;
                 context.Bag.TryGetValue("BackupPath", out var bagPath);
                 backupPath ??= bagPath?.ToString();
 
-                if (!string.IsNullOrEmpty(backupPath))
+                if (!string.IsNullOrEmpty(backupPath) && !strategy.DryRun)
                 {
                     result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Attempting rollback");
 
-                    // Use a fresh CancellationToken for rollback — the linked token may be cancelled by timeout
-                    var rolledBack = await TryRollbackAsync(backupPath, CancellationToken.None);
+                    // Use a fresh CancellationToken for rollback — the linked token may be cancelled by timeout.
+                    var rolledBack = await RollbackAsync(backupPath, CancellationToken.None);
                     if (rolledBack)
                     {
                         result.RolledBack = true;
                         result.Status = UpdateStatus.RolledBack;
                         result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Rollback completed");
+                    }
+                    else
+                    {
+                        result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Rollback failed");
                     }
                 }
             }
@@ -194,14 +288,14 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
         finally
         {
             result.EndTime = DateTime.UtcNow;
-            GeneralTracer.Info($"Driver update finished. Duration={result.DurationMs}ms, Success={result.Success}");
+            GeneralTracer.Info($"Driver update finished. Duration={result.DurationMs}ms, Success={result.Success}, Status={result.Status}");
 
             progress?.Report(new UpdateProgress
             {
                 CurrentStatus = result.Status,
                 StepName = result.Success ? "Completed" : "Failed",
                 Percentage = 100,
-                Message = result.Success ? "Driver update completed successfully" : result.Error?.Message ?? "Failed",
+                Message = result.Success ? result.Message : result.Error?.Message ?? "Failed",
                 StepIndex = stepCount,
                 TotalSteps = stepCount
             });
@@ -210,6 +304,18 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
         }
 
         return result;
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<UpdateResult> UpdateIfNeededAsync(
+        DriverInfo driverInfo,
+        UpdateStrategy? strategy = null,
+        IProgress<UpdateProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        strategy ??= new UpdateStrategy();
+        strategy.Mode = UpdateMode.Incremental;
+        return await UpdateAsync(driverInfo, strategy, progress, cancellationToken);
     }
 
     /// <inheritdoc/>
@@ -237,7 +343,10 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
             if (driverInfo.TrustedPublishers.Count > 0)
             {
                 if (!await _validator.ValidateSignatureAsync(
-                        driverInfo.FilePath, driverInfo.TrustedPublishers, cancellationToken))
+                        driverInfo.FilePath,
+                        driverInfo.TrustedPublishers,
+                        _options.TrustedCertificateThumbprints,
+                        cancellationToken))
                 {
                     return false;
                 }
@@ -260,7 +369,21 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
     {
         try
         {
-            return await _backup.BackupAsync(driverInfo.FilePath, backupPath, cancellationToken);
+            var ok = await _backup.BackupAsync(driverInfo.FilePath, backupPath, cancellationToken);
+            if (ok)
+            {
+                var manifest = new BackupManifest
+                {
+                    DriverName = driverInfo.Name,
+                    DriverVersion = driverInfo.Version,
+                    Source = BackupManifest.SourcePackage,
+                    OriginalFilePath = driverInfo.FilePath,
+                    Platform = CompatibilityChecker.GetCurrentOS()
+                };
+                BackupManifestStore.Save(manifest, backupPath);
+            }
+
+            return ok;
         }
         catch (Exception ex)
         {
@@ -274,7 +397,67 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
         string backupPath,
         CancellationToken cancellationToken = default)
     {
-        return await TryRollbackAsync(backupPath, cancellationToken);
+        try
+        {
+            GeneralTracer.Info($"Rolling back from: {backupPath}");
+
+            if (!Directory.Exists(backupPath))
+            {
+                GeneralTracer.Error($"Backup directory not found: {backupPath}");
+                return false;
+            }
+
+            // Generic manifest-driven restore: copy each backed-up file back to its original
+            // location. Platform updaters override this for driver-store aware rollback.
+            var manifest = BackupManifestStore.Load(backupPath);
+            if (manifest is null)
+            {
+                GeneralTracer.Warn($"No backup manifest found in: {backupPath}");
+                return false;
+            }
+
+            var originalDir = Path.GetDirectoryName(manifest.OriginalFilePath);
+            if (string.IsNullOrEmpty(originalDir))
+            {
+                GeneralTracer.Error($"Cannot determine restore target from '{manifest.OriginalFilePath}'.");
+                return false;
+            }
+
+            foreach (var entry in manifest.Files)
+            {
+                var sourcePath = Path.Combine(backupPath, entry.RelativePath);
+                var targetPath = Path.Combine(originalDir, entry.RelativePath);
+
+                Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+                File.Copy(sourcePath, targetPath, overwrite: true);
+                GeneralTracer.Info($"Restored {entry.RelativePath}");
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Error("Rollback failed", ex);
+            return false;
+        }
+    }
+
+    /// <inheritdoc/>
+    public abstract Task<List<InstalledDriverInfo>> GetInstalledDriversAsync(CancellationToken cancellationToken = default);
+
+    /// <inheritdoc/>
+    public virtual Task<List<BackupManifest>> ListBackupsAsync(string? backupRoot = null, CancellationToken cancellationToken = default)
+    {
+        var root = Path.GetFullPath(backupRoot ?? _options.DefaultBackupPath);
+        return Task.Run(() => BackupManifestStore.List(root), cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public virtual Task<int> PurgeBackupsAsync(string? backupRoot = null, int? keep = null, CancellationToken cancellationToken = default)
+    {
+        var root = Path.GetFullPath(backupRoot ?? _options.DefaultBackupPath);
+        var keepCount = keep ?? _options.BackupsToKeep;
+        return Task.Run(() => BackupManifestStore.Purge(root, keepCount), cancellationToken);
     }
 
     /// <inheritdoc/>
@@ -322,55 +505,29 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
         IProgress<UpdateProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
-        var driverList = drivers.ToList();
+        // Higher priority first; OrderBy is stable so equal priorities keep input order.
+        var driverList = drivers
+            .Select((driver, index) => (Driver: driver, Index: index))
+            .OrderByDescending(x => strategy.Priority + (x.Driver.Metadata.TryGetValue("Priority", out var p) && int.TryParse(p, out var pi) ? pi : 0))
+            .ThenBy(x => x.Index)
+            .Select(x => x.Driver)
+            .ToList();
+
         var result = new BatchUpdateResult { Results = new List<DriverUpdateEntry>(driverList.Count) };
         var startTime = DateTime.UtcNow;
         int completed = 0;
 
-        GeneralTracer.Info($"Starting batch update: {driverList.Count} driver(s), mode={mode}");
+        var maxDop = Math.Max(1, strategy.MaxDegreeOfParallelism);
+        if (mode == BatchMode.Sequential)
+            maxDop = 1;
 
-        if (mode == BatchMode.Parallel)
-        {
-            var tasks = driverList.Select(async (driver, index) =>
-            {
-                progress?.Report(new UpdateProgress
-                {
-                    CurrentStatus = UpdateStatus.NotStarted,
-                    StepName = $"Batch [{index + 1}/{driverList.Count}]",
-                    Percentage = 0,
-                    Message = $"Starting: {driver.Name}",
-                    StepIndex = index,
-                    TotalSteps = driverList.Count
-                });
+        GeneralTracer.Info($"Starting batch update: {driverList.Count} driver(s), mode={mode}, maxDop={maxDop}");
 
-                var updateResult = await UpdateAsync(driver, strategy, cancellationToken: cancellationToken);
-
-                var currentCompleted = Interlocked.Increment(ref completed);
-                progress?.Report(new UpdateProgress
-                {
-                    CurrentStatus = updateResult.Status,
-                    StepName = $"Batch [{index + 1}/{driverList.Count}]",
-                    Percentage = (int)((float)currentCompleted / driverList.Count * 100),
-                    Message = updateResult.Success ? $"OK: {driver.Name}" : $"FAIL: {driver.Name}",
-                    StepIndex = index,
-                    TotalSteps = driverList.Count
-                });
-
-                return new DriverUpdateEntry
-                {
-                    DriverInfo = driver,
-                    Success = updateResult.Success,
-                    Result = updateResult
-                };
-            }).ToList();
-
-            var entries = await Task.WhenAll(tasks);
-            result.Results.AddRange(entries);
-        }
-        else
+        if (maxDop == 1)
         {
             for (int i = 0; i < driverList.Count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var driver = driverList[i];
 
                 progress?.Report(new UpdateProgress
@@ -404,6 +561,43 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                 });
             }
         }
+        else
+        {
+            using var gate = new SemaphoreSlim(maxDop);
+            var tasks = driverList.Select(async (driver, index) =>
+            {
+                await gate.WaitAsync(cancellationToken);
+                try
+                {
+                    var updateResult = await UpdateAsync(driver, strategy, cancellationToken: cancellationToken);
+
+                    var currentCompleted = Interlocked.Increment(ref completed);
+                    progress?.Report(new UpdateProgress
+                    {
+                        CurrentStatus = updateResult.Status,
+                        StepName = $"Batch [{currentCompleted}/{driverList.Count}]",
+                        Percentage = (int)((float)currentCompleted / driverList.Count * 100),
+                        Message = updateResult.Success ? $"OK: {driver.Name}" : $"FAIL: {driver.Name}",
+                        StepIndex = index,
+                        TotalSteps = driverList.Count
+                    });
+
+                    return new DriverUpdateEntry
+                    {
+                        DriverInfo = driver,
+                        Success = updateResult.Success,
+                        Result = updateResult
+                    };
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            }).ToList();
+
+            var entries = await Task.WhenAll(tasks);
+            result.Results.AddRange(entries);
+        }
 
         result.SucceededCount = result.Results.Count(r => r.Success);
         result.FailedCount = result.Results.Count(r => !r.Success);
@@ -420,14 +614,13 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
 
     /// <summary>
     /// Platform-specific driver installation logic. Subclasses must implement this.
+    /// Steps communicate through the context bag (e.g. set <c>RestartRequired</c>).
     /// </summary>
-    /// <param name="driverInfo">Driver information.</param>
-    /// <param name="strategy">Update strategy.</param>
+    /// <param name="context">Pipeline context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <exception cref="DriverInstallationException">Thrown when installation fails.</exception>
     protected abstract Task InstallCoreAsync(
-        DriverInfo driverInfo,
-        UpdateStrategy strategy,
+        PipelineContext context,
         CancellationToken cancellationToken);
 
     /// <summary>
@@ -438,6 +631,10 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
     /// <returns>Ordered pipeline steps.</returns>
     protected virtual IEnumerable<IPipelineStep> GetPipelineSteps(UpdateStrategy strategy)
     {
+        if (_downloader is not null)
+            yield return DefaultPipelineSteps.CreateDownloadStep(_downloader);
+
+        yield return DefaultPipelineSteps.CreateVersionCheckStep(GetInstalledDriversAsync);
         yield return DefaultPipelineSteps.CreateValidateStep(_validator);
         yield return DefaultPipelineSteps.CreateBackupStep(_backup);
         yield return DefaultPipelineSteps.CreateInstallStep(InstallCoreAsync);
@@ -449,10 +646,23 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
     /// Subclasses can override to provide platform-specific verification.
     /// </summary>
     protected virtual Task<bool> VerifyInstallationAsync(
-        DriverInfo driverInfo,
+        PipelineContext context,
         CancellationToken cancellationToken)
     {
         return Task.FromResult(true);
+    }
+
+    /// <summary>
+    /// Platform hook invoked by the backup step: exports the currently installed driver package
+    /// into the given directory. Returns false when unsupported or no installed driver matches —
+    /// the pipeline then backs up the local package files instead.
+    /// </summary>
+    protected virtual Task<bool> TryBackupInstalledDriverAsync(
+        DriverInfo driverInfo,
+        string backupDirectory,
+        CancellationToken cancellationToken)
+    {
+        return Task.FromResult(false);
     }
 
     /// <summary>
@@ -462,6 +672,8 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
 
     /// <summary>
     /// Parses driver information from a file. Subclasses should override for platform-specific formats.
+    /// Note: the returned DriverInfo must NOT set <see cref="DriverInfo.Hash"/> from the file itself —
+    /// self-computed hashes validate nothing. Use <see cref="DriverInfo.Metadata"/> if needed.
     /// </summary>
     protected virtual DriverInfo? ParseDriverFromFile(string filePath)
     {
@@ -476,47 +688,103 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
     // ─── Events ────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Raised when a pipeline step starts executing.
+    /// Raises <see cref="OnStepStarted"/>.
     /// </summary>
-    public event Action<string>? OnStepStarted;
+    protected virtual void RaiseStepStarted(string stepName) => OnStepStarted?.Invoke(stepName);
 
     /// <summary>
-    /// Raised when a pipeline step completes successfully.
+    /// Raises <see cref="OnStepCompleted"/>.
     /// </summary>
-    public event Action<string>? OnStepCompleted;
+    protected virtual void RaiseStepCompleted(string stepName) => OnStepCompleted?.Invoke(stepName);
 
     /// <summary>
-    /// Raised when the entire update process completes.
+    /// Raises <see cref="OnUpdateCompleted"/>.
     /// </summary>
-    public event Action<UpdateResult>? OnUpdateCompleted;
+    protected virtual void RaiseUpdateCompleted(UpdateResult result) => OnUpdateCompleted?.Invoke(result);
 
     // ─── Helpers ───────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Attempts to roll back the driver to the given backup path.
-    /// </summary>
-    protected virtual async Task<bool> TryRollbackAsync(
-        string backupPath,
-        CancellationToken cancellationToken)
+    private bool GetRestartRequired(PipelineContext context)
     {
+        return context.Bag.TryGetValue("RestartRequired", out var value) && value is true;
+    }
+
+    private async Task HandleRestartAsync(UpdateStrategy strategy, UpdateResult result)
+    {
+        if (strategy.RestartMode == RestartMode.None)
+            return;
+
         try
         {
-            GeneralTracer.Info($"Rolling back from: {backupPath}");
+            var restarted = await RestartHelper.HandleRestartAsync(
+                strategy.RestartMode,
+                _options.RestartCallback,
+                _options.RestartPromptCallback,
+                delaySeconds: 30,
+                message: result.RestartRequired
+                    ? "Driver update requires a system restart to complete."
+                    : $"Driver update completed; restart configured for {driverModeName(strategy.RestartMode)}.",
+                CancellationToken.None);
 
-            if (!Directory.Exists(backupPath))
+            if (restarted)
             {
-                GeneralTracer.Error($"Backup directory not found: {backupPath}");
-                return false;
+                result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Restart initiated ({strategy.RestartMode})");
             }
-
-            return true;
+            else if (strategy.RestartMode == RestartMode.Prompt && _options.RestartPromptCallback is not null)
+            {
+                // The consumer asked the user and the user postponed — keep the flag set so the
+                // application can surface a "restart pending" banner later.
+                result.RestartRequired = true;
+            }
         }
         catch (Exception ex)
         {
-            GeneralTracer.Error("Rollback failed", ex);
-            return false;
+            GeneralTracer.Warn($"Restart handling failed: {ex.Message}");
+            result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] WARNING: restart handling failed - {ex.Message}");
         }
     }
+
+    private static string driverModeName(RestartMode mode) => mode.ToString();
+
+    private async Task CleanupBackupsAsync(PipelineContext context, UpdateResult result)
+    {
+        if (!_options.AutoCleanupBackups)
+            return;
+
+        try
+        {
+            var root = DefaultPipelineSteps.ResolveBackupRoot(context);
+            var purged = BackupManifestStore.Purge(root, _options.BackupsToKeep);
+            if (purged > 0)
+                result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Cleaned up {purged} old backup(s)");
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"Backup cleanup failed: {ex.Message}");
+        }
+
+        await Task.CompletedTask;
+    }
+
+    private static ErrorInfo BuildTimeoutError(int timeoutSeconds) => new()
+    {
+        Type = ErrorType.Timeout,
+        Code = "ERR_TIMEOUT",
+        Message = $"Driver update timed out after {timeoutSeconds} seconds.",
+        CanRetry = true,
+        SuggestedResolution = "Increase the timeout value in UpdateStrategy.TimeoutSeconds or in DrivelutionOptions.DefaultTimeoutSeconds.",
+        Timestamp = DateTime.UtcNow
+    };
+
+    private static ErrorInfo BuildCancelError(int timeoutSeconds) => new()
+    {
+        Type = ErrorType.UserCancelled,
+        Code = "ERR_CANCELLED",
+        Message = "Driver update was cancelled by the user.",
+        CanRetry = true,
+        SuggestedResolution = "The operation was cancelled; start it again if this was not intended.",
+        Timestamp = DateTime.UtcNow
+    };
 
     /// <summary>
     /// Maps an exception to a structured <see cref="ErrorInfo"/> object.
@@ -532,7 +800,8 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                 DriverInstallationException dex => dex.CanRetry ? "ERR_INSTALL_RETRY" : "ERR_INSTALL",
                 DriverBackupException => "ERR_BACKUP",
                 DriverRollbackException => "ERR_ROLLBACK",
-                OperationCanceledException => "ERR_TIMEOUT",
+                TimeoutException => "ERR_TIMEOUT",
+                OperationCanceledException => "ERR_CANCELLED",
                 _ => "ERR_UNKNOWN"
             },
             Type = ex switch
@@ -541,14 +810,21 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                 DriverValidationException => ErrorType.HashValidationFailed,
                 DriverBackupException => ErrorType.BackupFailed,
                 DriverRollbackException => ErrorType.RollbackFailed,
-                OperationCanceledException => ErrorType.Timeout,
+                TimeoutException => ErrorType.Timeout,
+                OperationCanceledException => ErrorType.UserCancelled,
                 _ => ErrorType.Unknown
             },
             Message = ex.Message,
             Details = ex.ToString(),
             StackTrace = ex.StackTrace,
             Timestamp = DateTime.UtcNow,
-            CanRetry = ex is DriverInstallationException die && die.CanRetry,
+            CanRetry = ex switch
+            {
+                DriverInstallationException die => die.CanRetry,
+                CommandExecutionException cex => cex.CanRetry,
+                OperationCanceledException => true,
+                _ => false
+            },
             SuggestedResolution = GetSuggestedResolution(ex)
         };
     }
@@ -560,7 +836,8 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
             DriverPermissionException => "Restart the application with administrator/root privileges.",
             DriverValidationException dv => $"Check the driver file integrity and retry. Details: {dv.Message}",
             DriverInstallationException => "Verify the driver is compatible with your system and try again.",
-            OperationCanceledException => "Increase the timeout value in UpdateStrategy.TimeoutSeconds.",
+            TimeoutException => "Increase the timeout value in UpdateStrategy.TimeoutSeconds or in DrivelutionOptions.DefaultTimeoutSeconds.",
+            OperationCanceledException => "The operation was cancelled; start it again if this was not intended.",
             _ => "Check logs for details and retry."
         };
     }

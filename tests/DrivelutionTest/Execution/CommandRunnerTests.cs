@@ -93,14 +93,16 @@ public class CommandRunnerTests
     }
 
     [Fact]
-    public async Task RunOrThrowAsync_FailingCommand_ThrowsInvalidOperationException()
+    public async Task RunOrThrowAsync_FailingCommand_ThrowsCommandExecutionException()
     {
         var runner = new CommandRunner();
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+        var ex = await Assert.ThrowsAsync<CommandExecutionException>(
             () => runner.RunOrThrowAsync("cmd", new[] { "/c", "exit 1" }));
 
         Assert.Contains("failed with exit code 1", ex.Message);
+        Assert.Equal(1, ex.ExitCode);
+        Assert.True(ex.CanRetry);
     }
 
     #endregion
@@ -118,6 +120,39 @@ public class CommandRunnerTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => runner.RunAsync("cmd", new[] { "/c", "ping -n 10 127.0.0.1 > nul" }, cts.Token));
+    }
+
+    #endregion
+
+    #region RunAsync — per-command timeout
+
+    [Fact]
+    public async Task RunAsync_WithTimeout_KillsProcessAndThrowsTimeoutException()
+    {
+        var runner = new CommandRunner();
+
+        var ex = await Assert.ThrowsAsync<TimeoutException>(
+            () => runner.RunAsync(
+                "cmd",
+                new[] { "/c", "ping -n 10 127.0.0.1 > nul" },
+                CancellationToken.None,
+                TimeSpan.FromMilliseconds(300)));
+
+        Assert.Contains("timed out", ex.Message);
+    }
+
+    [Fact]
+    public async Task RunAsync_WithTimeout_CompletesBeforeTimeout_ReturnsResult()
+    {
+        var runner = new CommandRunner();
+
+        var result = await runner.RunAsync(
+            "cmd",
+            new[] { "/c", "exit 0" },
+            CancellationToken.None,
+            TimeSpan.FromSeconds(30));
+
+        Assert.True(result.Success);
     }
 
     #endregion

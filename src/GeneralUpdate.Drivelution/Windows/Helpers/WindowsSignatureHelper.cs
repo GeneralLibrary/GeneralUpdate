@@ -18,10 +18,14 @@ public static class WindowsSignatureHelper
     /// </summary>
     /// <param name="filePath">文件路径 / File path</param>
     /// <param name="trustedPublishers">信任的发布者列表 / Trusted publishers list</param>
+    /// <param name="trustedThumbprints">信任的证书指纹列表（匹配任一即通过）/ Trusted certificate thumbprints (any match passes)</param>
     /// <returns>是否验证通过 / Whether validation succeeded</returns>
-    public static async Task<bool> ValidateAuthenticodeSignatureAsync(string filePath, IEnumerable<string> trustedPublishers)
+    public static async Task<bool> ValidateAuthenticodeSignatureAsync(
+        string filePath,
+        IEnumerable<string> trustedPublishers,
+        IEnumerable<string>? trustedThumbprints = null)
     {
-        return await Task.Run(() => ValidateAuthenticodeSignature(filePath, trustedPublishers));
+        return await Task.Run(() => ValidateAuthenticodeSignature(filePath, trustedPublishers, trustedThumbprints));
     }
 
     /// <summary>
@@ -30,8 +34,12 @@ public static class WindowsSignatureHelper
     /// </summary>
     /// <param name="filePath">文件路径 / File path</param>
     /// <param name="trustedPublishers">信任的发布者列表 / Trusted publishers list</param>
+    /// <param name="trustedThumbprints">信任的证书指纹列表 / Trusted certificate thumbprints</param>
     /// <returns>是否验证通过 / Whether validation succeeded</returns>
-    public static bool ValidateAuthenticodeSignature(string filePath, IEnumerable<string> trustedPublishers)
+    public static bool ValidateAuthenticodeSignature(
+        string filePath,
+        IEnumerable<string> trustedPublishers,
+        IEnumerable<string>? trustedThumbprints = null)
     {
         if (!File.Exists(filePath))
         {
@@ -69,6 +77,18 @@ public static class WindowsSignatureHelper
                 {
                     // Certificate is not within its validity period
                     return false;
+                }
+
+                // Thumbprint match: an exact fingerprint match is accepted before any publisher check.
+                var thumbprints = trustedThumbprints?
+                    .Where(t => !string.IsNullOrWhiteSpace(t))
+                    .Select(t => t.Trim())
+                    .ToList() ?? new List<string>();
+
+                if (thumbprints.Any(t => cert2.Thumbprint.Equals(t, StringComparison.OrdinalIgnoreCase)))
+                {
+                    // File is signed by a certificate with a trusted thumbprint
+                    return true;
                 }
 
                 // If trustedPublishers is empty, accept any valid signature

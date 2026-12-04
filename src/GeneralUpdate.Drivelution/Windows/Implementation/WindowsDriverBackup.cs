@@ -2,12 +2,15 @@ using System.Runtime.Versioning;
 using GeneralUpdate.Drivelution;
 using GeneralUpdate.Drivelution.Abstractions;
 using GeneralUpdate.Drivelution.Abstractions.Exceptions;
+using GeneralUpdate.Drivelution.Core.Utilities;
 
 namespace GeneralUpdate.Drivelution.Windows.Implementation;
 
 /// <summary>
-/// Windows驱动备份实现
-/// Windows driver backup implementation
+/// Windows驱动备份实现：备份驱动包目录（INF 及其同级的 .sys/.cat/.dll 等全部文件），
+/// 回滚时由平台回滚逻辑配合 pnputil 重新安装备份包。
+/// Windows driver backup: copies the whole driver package directory (the INF plus sibling
+/// .sys/.cat/.dll files); rollback reinstalls the backed-up package via pnputil.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public class WindowsDriverBackup : IDriverBackup
@@ -26,36 +29,46 @@ public class WindowsDriverBackup : IDriverBackup
 
         try
         {
-            if (!File.Exists(sourcePath))
+            var sourceExists = File.Exists(sourcePath) || Directory.Exists(sourcePath);
+            if (!sourceExists)
             {
                 throw new FileNotFoundException($"Source file not found: {sourcePath}");
             }
 
             // Ensure backup directory exists
-            var backupDir = Path.GetDirectoryName(backupPath);
-            if (!string.IsNullOrEmpty(backupDir) && !Directory.Exists(backupDir))
+            Directory.CreateDirectory(backupPath);
+
+            if (Directory.Exists(sourcePath))
             {
-                Directory.CreateDirectory(backupDir);
-                GeneralTracer.Info($"Created backup directory: {backupDir}");
+                // Whole package directory — copy recursively.
+                await Task.Run(() => CopyDirectory(sourcePath, backupPath), cancellationToken);
+            }
+            else
+            {
+                // Single file: when the source is an INF, pull in its package siblings too —
+                // an INF alone cannot reinstall a driver.
+                var sourceDir = Path.GetDirectoryName(Path.GetFullPath(sourcePath))!;
+                var sourceFile = Path.GetFileName(sourcePath);
+
+                foreach (var file in Directory.GetFiles(sourceDir))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var name = Path.GetFileName(file);
+                    File.Copy(file, Path.Combine(backupPath, name), overwrite: true);
+                }
+
+                if (!File.Exists(Path.Combine(backupPath, sourceFile)))
+                {
+                    File.Copy(sourcePath, Path.Combine(backupPath, sourceFile), overwrite: true);
+                }
             }
 
-            // Add timestamp to backup filename to avoid conflicts
-            var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            var fileName = Path.GetFileNameWithoutExtension(backupPath);
-            var extension = Path.GetExtension(backupPath);
-            var backupPathWithTimestamp = Path.Combine(
-                backupDir ?? string.Empty,
-                $"{fileName}_{timestamp}{extension}");
-
-            // Copy file asynchronously
-            using (var sourceStream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true))
-            using (var destinationStream = new FileStream(backupPathWithTimestamp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
-            {
-                await sourceStream.CopyToAsync(destinationStream, cancellationToken);
-            }
-
-            GeneralTracer.Info($"Driver backup completed successfully: {backupPathWithTimestamp}");
+            GeneralTracer.Info($"Driver backup completed successfully: {backupPath}");
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -74,12 +87,11 @@ public class WindowsDriverBackup : IDriverBackup
 
         try
         {
-            if (!File.Exists(backupPath))
+            if (!File.Exists(backupPath) && !Directory.Exists(backupPath))
             {
-                throw new FileNotFoundException($"Backup file not found: {backupPath}");
+                throw new FileNotFoundException($"Backup not found: {backupPath}");
             }
 
-            // Ensure target directory exists
             var targetDir = Path.GetDirectoryName(targetPath);
             if (!string.IsNullOrEmpty(targetDir) && !Directory.Exists(targetDir))
             {
@@ -105,6 +117,10 @@ public class WindowsDriverBackup : IDriverBackup
             GeneralTracer.Info("Driver restore completed successfully");
             return true;
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             GeneralTracer.Error("Failed to restore driver", ex);
@@ -123,17 +139,22 @@ public class WindowsDriverBackup : IDriverBackup
         {
             try
             {
+                if (Directory.Exists(backupPath))
+                {
+                    Directory.Delete(backupPath, recursive: true);
+                    GeneralTracer.Info("Backup deleted successfully");
+                    return true;
+                }
+
                 if (File.Exists(backupPath))
                 {
                     File.Delete(backupPath);
                     GeneralTracer.Info("Backup deleted successfully");
                     return true;
                 }
-                else
-                {
-                    GeneralTracer.Warn($"Backup file not found: {backupPath}");
-                    return false;
-                }
+
+                GeneralTracer.Warn($"Backup not found: {backupPath}");
+                return false;
             }
             catch (Exception ex)
             {
@@ -141,5 +162,20 @@ public class WindowsDriverBackup : IDriverBackup
                 return false;
             }
         }, cancellationToken);
+    }
+
+    private static void CopyDirectory(string sourceDir, string targetDir)
+    {
+        Directory.CreateDirectory(targetDir);
+
+        foreach (var file in Directory.GetFiles(sourceDir))
+        {
+            File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), overwrite: true);
+        }
+
+        foreach (var dir in Directory.GetDirectories(sourceDir))
+        {
+            CopyDirectory(dir, Path.Combine(targetDir, Path.GetFileName(dir)));
+        }
     }
 }

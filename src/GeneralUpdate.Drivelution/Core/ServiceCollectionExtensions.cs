@@ -1,10 +1,11 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using GeneralUpdate.Drivelution.Abstractions;
 using GeneralUpdate.Drivelution.Abstractions.Configuration;
 using GeneralUpdate.Drivelution.Core.Execution;
+using GeneralUpdate.Drivelution.Core.Network;
 using GeneralUpdate.Drivelution.Windows.Implementation;
 using GeneralUpdate.Drivelution.Linux.Implementation;
-using GeneralUpdate.Drivelution.MacOS.Implementation;
 
 namespace GeneralUpdate.Drivelution.Core;
 
@@ -49,27 +50,55 @@ public static class ServiceCollectionExtensions
 
         // Infrastructure
         services.AddSingleton<ICommandRunner, CommandRunner>();
+        services.AddSingleton<INetworkDownloader>(sp =>
+            new HttpNetworkDownloader(sp.GetRequiredService<DrivelutionOptions>().NetworkProxy));
 
-        // Platform-specific registrations
+        // Platform-specific registrations. Resolving IGeneralDrivelution also bridges
+        // GeneralTracer to the application's ILoggerFactory when one is registered.
         if (OperatingSystem.IsWindows())
         {
             services.AddSingleton<IDriverValidator, WindowsDriverValidator>();
             services.AddSingleton<IDriverBackup, WindowsDriverBackup>();
-            services.AddSingleton<IGeneralDrivelution, WindowsGeneralDrivelution>();
+            services.AddSingleton<IGeneralDrivelution>(sp =>
+            {
+                BridgeTracerToLogger(sp);
+                return new WindowsGeneralDrivelution(
+                    sp.GetRequiredService<IDriverValidator>(),
+                    sp.GetRequiredService<IDriverBackup>(),
+                    sp.GetRequiredService<ICommandRunner>(),
+                    sp.GetRequiredService<DrivelutionOptions>(),
+                    sp.GetService<INetworkDownloader>());
+            });
         }
         else if (OperatingSystem.IsLinux())
         {
-            services.AddSingleton<IDriverValidator, LinuxDriverValidator>();
+            services.AddSingleton<IDriverValidator>(sp =>
+                new LinuxDriverValidator(
+                    sp.GetRequiredService<ICommandRunner>(),
+                    sp.GetRequiredService<DrivelutionOptions>()));
             services.AddSingleton<IDriverBackup, LinuxDriverBackup>();
-            services.AddSingleton<IGeneralDrivelution, LinuxGeneralDrivelution>();
+            services.AddSingleton<IGeneralDrivelution>(sp =>
+            {
+                BridgeTracerToLogger(sp);
+                return new LinuxGeneralDrivelution(
+                    sp.GetRequiredService<IDriverValidator>(),
+                    sp.GetRequiredService<IDriverBackup>(),
+                    sp.GetRequiredService<ICommandRunner>(),
+                    sp.GetRequiredService<DrivelutionOptions>(),
+                    sp.GetService<INetworkDownloader>());
+            });
         }
-        else if (OperatingSystem.IsMacOS())
-        {
-            services.AddSingleton<IDriverValidator, MacOSDriverValidator>();
-            services.AddSingleton<IDriverBackup, MacOSDriverBackup>();
-            services.AddSingleton<IGeneralDrivelution, MacOsGeneralDrivelution>();
-        }
+        // macOS is no longer supported: nothing is registered on other platforms.
 
         return services;
+    }
+
+    private static void BridgeTracerToLogger(IServiceProvider serviceProvider)
+    {
+        var loggerFactory = serviceProvider.GetService<ILoggerFactory>();
+        if (loggerFactory is not null)
+        {
+            GeneralTracer.SetExternalLogger(loggerFactory.CreateLogger("GeneralUpdate.Drivelution"));
+        }
     }
 }

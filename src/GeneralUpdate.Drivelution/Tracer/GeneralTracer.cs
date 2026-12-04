@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
 
 namespace GeneralUpdate.Drivelution;
 
@@ -95,6 +96,22 @@ public static class GeneralTracer
         }
     }
 
+    private static Microsoft.Extensions.Logging.ILogger? _externalLogger;
+
+    /// <summary>
+    /// 桥接到 Microsoft.Extensions.Logging：设置后所有跟踪消息会同时写入该 ILogger
+    /// （内置的 Console/文件监听不受影响，可用 <see cref="SetTracingEnabled"/>（false）关闭）。
+    /// Bridges to Microsoft.Extensions.Logging: once set, all trace messages are also written to
+    /// this ILogger (built-in console/file listeners are unaffected; disable them via SetTracingEnabled(false)).
+    /// </summary>
+    public static void SetExternalLogger(Microsoft.Extensions.Logging.ILogger? logger)
+    {
+        lock (_lockObj)
+        {
+            _externalLogger = logger;
+        }
+    }
+
     public static bool IsTracingEnabled()
     {
         lock (_lockObj)
@@ -129,6 +146,36 @@ public static class GeneralTracer
         }
 
         Trace.WriteLine(fullMessage);
+        WriteToExternalLogger(level, fullMessage);
+    }
+
+    private static void WriteToExternalLogger(TraceLevel level, string fullMessage)
+    {
+        Microsoft.Extensions.Logging.ILogger? logger;
+        lock (_lockObj)
+        {
+            logger = _externalLogger;
+        }
+
+        if (logger is null)
+            return;
+
+        try
+        {
+            logger.Log(level switch
+            {
+                TraceLevel.Verbose => LogLevel.Debug,
+                TraceLevel.Info => LogLevel.Information,
+                TraceLevel.Warning => LogLevel.Warning,
+                TraceLevel.Error => LogLevel.Error,
+                TraceLevel.Off => LogLevel.Critical,
+                _ => LogLevel.Information
+            }, fullMessage);
+        }
+        catch
+        {
+            // Logging must never break the driver update flow.
+        }
     }
 
     private static string GetLevelName(TraceLevel level) => level switch
