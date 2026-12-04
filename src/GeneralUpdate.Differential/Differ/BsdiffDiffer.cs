@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -146,11 +145,13 @@ namespace GeneralUpdate.Differential.Differ
 
                     int[] I = SuffixSort(oldBytes, cancellationToken);
 
-                    // Diff/extra accumulators are disk-backed: each grows to the new file size,
-                    // so keeping them on the heap would push generation-time peak memory to
-                    // roughly old + 3x new. DeleteOnClose guarantees cleanup on every exit path.
-                    using (Stream dbScratch = CreateScratchStream())
-                    using (Stream ebScratch = CreateScratchStream())
+                    // Diff/extra accumulators each grow to the new file size. Small and medium
+                    // files accumulate in preallocated heap buffers (same peak as the original
+                    // implementation, zero disk I/O); files beyond ScratchMemoryThreshold fall
+                    // back to delete-on-close scratch files so generation peak stays bounded no
+                    // matter how large the input.
+                    using (Stream dbScratch = CreateAccumulator(newBytes.Length))
+                    using (Stream ebScratch = CreateAccumulator(newBytes.Length))
                     {
                     using (var compressStream = _compressionProvider.CreateCompressStream(output))
                     {
@@ -531,11 +532,21 @@ namespace GeneralUpdate.Differential.Differ
         }
 
         /// <summary>
-        /// Creates a temporary accumulation stream for the diff/extra blocks. The file exists only
-        /// for the lifetime of the returned stream (DeleteOnClose) and is read back sequentially.
+        /// Accumulator memory/disk threshold: below it the diff/extra blocks live in the heap
+        /// (fast path, same as the original implementation); above it they spill to scratch files
+        /// to keep the generation-time peak bounded.
         /// </summary>
-        private static Stream CreateScratchStream()
+        private const int ScratchMemoryThreshold = 64 * 1024 * 1024;
+
+        /// <summary>
+        /// Creates the diff/extra accumulator: a heap stream sized exactly to the new file for
+        /// typical inputs, or a delete-on-close scratch file for oversized ones.
+        /// </summary>
+        private static Stream CreateAccumulator(int newFileSize)
         {
+            if (newFileSize <= ScratchMemoryThreshold)
+                return new MemoryStream(newFileSize);
+
             var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
             return new BufferedStream(
                 new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None,
@@ -610,15 +621,21 @@ namespace GeneralUpdate.Differential.Differ
             // The stock implementation recurses on two sub-buckets per level; pathological inputs
             // can drive recursion depth to O(n) and overflow the stack. An explicit stack of
             // pending sub-buckets keeps the algorithm identical (h never changes across the
-            // recursion, so it stays out of the stack) while bounding managed stack usage.
-            var pending = new Stack<int[]>();
-            pending.Push(new[] { start, len });
+            // recursion, so it stays out of the stack) while bounding managed stack usage. The
+            // stack lives in two pooled int arrays with doubling growth — no per-push allocation.
+            int cap = 256;
+            var stackStart = new int[cap];
+            var stackLen = new int[cap];
+            int sp = 0;
+            stackStart[0] = start;
+            stackLen[0] = len;
+            sp = 1;
 
-            while (pending.Count > 0)
+            while (sp > 0)
             {
-                int[] frame = pending.Pop();
-                start = frame[0];
-                len = frame[1];
+                sp--;
+                start = stackStart[sp];
+                len = stackLen[sp];
 
             if (len < 16)
             {
@@ -702,7 +719,17 @@ namespace GeneralUpdate.Differential.Differ
             }
 
             if (jj > start)
-                pending.Push(new[] { start, jj - start });
+            {
+                if (sp == cap)
+                {
+                    cap *= 2;
+                    Array.Resize(ref stackStart, cap);
+                    Array.Resize(ref stackLen, cap);
+                }
+                stackStart[sp] = start;
+                stackLen[sp] = jj - start;
+                sp++;
+            }
 
             for (int i2 = 0; i2 < kk - jj; i2++)
                 v[I[jj + i2]] = kk - 1;
@@ -710,7 +737,17 @@ namespace GeneralUpdate.Differential.Differ
                 I[jj] = -1;
 
             if (start + len > kk)
-                pending.Push(new[] { kk, start + len - kk });
+            {
+                if (sp == cap)
+                {
+                    cap *= 2;
+                    Array.Resize(ref stackStart, cap);
+                    Array.Resize(ref stackLen, cap);
+                }
+                stackStart[sp] = kk;
+                stackLen[sp] = start + len - kk;
+                sp++;
+            }
             }
         }
 
