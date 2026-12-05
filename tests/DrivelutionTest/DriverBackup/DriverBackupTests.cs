@@ -70,12 +70,24 @@ public class DriverBackupTests : IDisposable
         Assert.Equal(3, Directory.GetFiles(Package, "*", SearchOption.AllDirectories).Length);
     }
 
-    [Fact]
-    public async Task BackupAsync_BackupInsideThePackageInAnotherSpelling_IsRefusedToo()
+    [Theory]
+    [InlineData("relative")]
+    [InlineData("absolute")]
+    public async Task BackupAsync_BackupInsideThePackageInAnotherSpelling_IsRefusedToo(string kind)
     {
-        // Relative, with a "." segment and a trailing separator — and on Windows, another case.
-        var backup = "./" + Path.GetRelativePath(Environment.CurrentDirectory, Path.Combine(Package, "backups", "one"))
-                     + Path.DirectorySeparatorChar;
+        // The same location spelled differently: with a "." segment and a trailing separator —
+        // and on Windows, in another case.
+        var target = Path.Combine(Package, "backups", "one");
+        var relative = Path.GetRelativePath(Environment.CurrentDirectory, target);
+        if (kind == "relative" && Path.IsPathRooted(relative))
+        {
+            return; // the working directory and the temp directory are on different drives (CI): no relative spelling exists
+        }
+
+        var backup = kind == "relative"
+            ? Path.Combine(".", relative)
+            : Path.Combine(Path.GetDirectoryName(Package)!, Path.GetFileName(Package), ".", "backups", "one");
+        backup += Path.DirectorySeparatorChar;
         if (OperatingSystem.IsWindows())
             backup = backup.ToUpperInvariant();
 
