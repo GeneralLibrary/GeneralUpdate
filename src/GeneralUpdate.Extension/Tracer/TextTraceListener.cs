@@ -52,7 +52,7 @@ public class TextTraceListener : TraceListener, IDisposable
         }
     }
 
-    public void Dispose()
+    public new void Dispose()
     {
         if (!_isDisposed)
         {

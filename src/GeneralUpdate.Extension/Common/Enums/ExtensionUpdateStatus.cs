@@ -30,5 +30,16 @@ public enum ExtensionUpdateStatus
     /// <summary>
     /// Update failed
     /// </summary>
-    UpdateFailed = 3
+    UpdateFailed = 3,
+
+    /// <summary>
+    /// The installed version is already the latest compatible version; no action was taken.
+    /// </summary>
+    AlreadyUpToDate = 4,
+
+    /// <summary>
+    /// The server version is not newer than the installed version and downgrade protection is active.
+    /// No action was taken.
+    /// </summary>
+    DowngradeBlocked = 5
 }

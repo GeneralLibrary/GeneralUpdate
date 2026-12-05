@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <IsPackable>false</IsPackable>
+    <Description>Usage examples for GeneralUpdate.Extension. Shipped in the repository (not in the NuGet package) so the library DLL stays free of dead sample code.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\GeneralUpdate.Extension\GeneralUpdate.Extension.csproj" />
+  </ItemGroup>
+
+</Project>

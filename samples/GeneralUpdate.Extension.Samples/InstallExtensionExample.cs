@@ -6,7 +6,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading.Tasks;
 
-namespace GeneralUpdate.Extension.Examples;
+namespace GeneralUpdate.Extension.Samples;
 
 /// <summary>
 /// Example demonstrating how to generate a valid extension package (zip file) and install it using InstallExtensionAsync.

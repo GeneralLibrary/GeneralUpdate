@@ -93,8 +93,12 @@ public class ExtensionHostBuilder
             _services.AddSingleton(_options);
 
         if (!_services.Any(sd => sd.ServiceType == typeof(IExtensionHttpClient)))
-            _services.AddSingleton<IExtensionHttpClient>(sp => 
-                new ExtensionHttpClient(_options.ServerUrl, _options.Scheme, _options.Token));
+            _services.AddSingleton<IExtensionHttpClient>(_ =>
+                new ExtensionHttpClient(_options.ServerUrl, _options.Scheme, _options.Token,
+                    timeout: _options.HttpTimeout,
+                    proxy: _options.Proxy,
+                    userAgent: _options.UserAgent,
+                    useSystemProxy: _options.UseSystemProxy));
 
         if (!_services.Any(sd => sd.ServiceType == typeof(IVersionCompatibilityChecker)))
         {
@@ -109,7 +113,8 @@ public class ExtensionHostBuilder
             if (_serviceFactory != null)
                 _services.AddSingleton(_serviceFactory.CreateDownloadQueueManager());
             else
-                _services.AddSingleton<IDownloadQueueManager, DownloadQueueManager>();
+                _services.AddSingleton<IDownloadQueueManager>(_ =>
+                    new DownloadQueueManager(3, completedTaskRetention: null, maxDownloadAttempts: _options.DownloadRetryAttempts));
         }
 
         if (!_services.Any(sd => sd.ServiceType == typeof(IPlatformMatcher)))
@@ -129,7 +134,12 @@ public class ExtensionHostBuilder
         
         var catalogPath = _options.CatalogPath ?? _options.ExtensionsDirectory;
         if (!_services.Any(sd => sd.ServiceType == typeof(IExtensionCatalog)))
-            _services.AddSingleton<IExtensionCatalog>(sp => new ExtensionCatalog(catalogPath));
+            _services.AddSingleton<IExtensionCatalog>(sp => new ExtensionCatalog(catalogPath, _options.SideBySideVersions));
+
+        // Extension loader (registry-only by default; use the GeneralUpdate.Extension.Loader
+        // package + .ConfigureServices to plug in AssemblyLoadContext-based loading)
+        if (!_services.Any(sd => sd.ServiceType == typeof(IExtensionLoader)))
+            _services.AddSingleton<IExtensionLoader, RegistryExtensionLoader>();
         
         if (!_services.Any(sd => sd.ServiceType == typeof(IDependencyResolver)))
         {

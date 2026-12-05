@@ -40,6 +40,13 @@ public interface IDownloadQueueManager : IDisposable
     void CancelTask(string extensionId);
 
     /// <summary>
+    /// Remove a completed task from the tracking dictionary immediately,
+    /// instead of waiting for the retention delay to elapse.
+    /// </summary>
+    /// <param name="extensionId">Extension ID</param>
+    void RemoveTask(string extensionId);
+
+    /// <summary>
     /// Get all active tasks
     /// </summary>
     /// <returns>List of active tasks</returns>

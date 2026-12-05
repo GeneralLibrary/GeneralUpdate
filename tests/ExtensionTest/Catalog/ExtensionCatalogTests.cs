@@ -123,15 +123,27 @@ public class ExtensionCatalogTests : IDisposable
     }
 
     [Fact]
-    public void LoadInstalledExtensions_解析失败_抛出InvalidOperationException()
+    public void LoadInstalledExtensions_解析失败_跳过坏manifest不影响其它扩展()
     {
+        // 11.0 行为变更：单个损坏的 manifest 只会被跳过并记录警告，
+        // 不再让整个目录加载失败（旧实现会抛出 InvalidOperationException）。
         Directory.CreateDirectory(_tempCatalogPath);
-        var extDir = Path.Combine(_tempCatalogPath, "bad-json");
-        Directory.CreateDirectory(extDir);
-        File.WriteAllText(Path.Combine(extDir, "manifest.json"), "not valid json {{{");
+        var badDir = Path.Combine(_tempCatalogPath, "bad-json");
+        Directory.CreateDirectory(badDir);
+        File.WriteAllText(Path.Combine(badDir, "manifest.json"), "not valid json {{{");
+
+        var goodDir = Path.Combine(_tempCatalogPath, "good-ext");
+        Directory.CreateDirectory(goodDir);
+        File.WriteAllText(Path.Combine(goodDir, "manifest.json"), JsonConvert.SerializeObject(
+            new ExtensionMetadata { Id = "good-ext", Name = "good" }));
 
         var catalog = CreateCatalog();
-        Assert.Throws<InvalidOperationException>(() => catalog.LoadInstalledExtensions());
+        catalog.LoadInstalledExtensions();
+
+        var loaded = catalog.GetInstalledExtensionById("good-ext");
+        Assert.NotNull(loaded);
+        Assert.Null(catalog.GetInstalledExtensionById("bad-json"));
+        Assert.Single(catalog.GetInstalledExtensions());
     }
 
     [Fact]

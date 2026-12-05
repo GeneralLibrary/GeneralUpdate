@@ -7,7 +7,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
-namespace GeneralUpdate.Extension.Examples;
+namespace GeneralUpdate.Extension.Samples;
 
 /// <summary>
 /// Example demonstrating the use of DependencyResolver for managing extension dependencies.

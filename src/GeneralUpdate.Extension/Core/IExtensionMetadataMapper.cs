@@ -38,6 +38,7 @@ public class DefaultExtensionMetadataMapper : IExtensionMetadataMapper
             Description = dto.Description,
             Format = dto.Format,
             Hash = dto.Hash,
+            Signature = dto.Signature,
             Publisher = dto.Publisher,
             License = dto.License,
             Categories = dto.Categories != null ? string.Join(",", dto.Categories) : null,

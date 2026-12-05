@@ -65,6 +65,18 @@ public class ExtensionMetadata
     public string? Hash { get; set; }
 
     /// <summary>
+    /// Optional RSA-SHA256 package signature (base64) over the package's SHA256 digest.
+    /// </summary>
+    public string? Signature { get; set; }
+
+    /// <summary>
+    /// Whether automatic update checking is enabled for this extension.
+    /// Null means "not set" (the global auto-update setting applies). Persisted with the
+    /// manifest so per-extension settings survive restarts.
+    /// </summary>
+    public bool? AutoUpdate { get; set; }
+
+    /// <summary>
     /// Publisher identifier
     /// </summary>
     public string? Publisher { get; set; }
