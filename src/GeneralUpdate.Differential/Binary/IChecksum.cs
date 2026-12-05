@@ -1,3 +1,4 @@
+#nullable disable
 namespace GeneralUpdate.Differential.Binary
 {
     public interface IChecksum

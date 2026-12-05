@@ -125,9 +125,18 @@ public class StartupHealthProcessTests : IDisposable
         Process? child = null;
         try
         {
-            Assert.True(SpinWait.SpinUntil(() => File.Exists(pidFile) || host.HasExited, TimeSpan.FromSeconds(10)));
-            Assert.True(File.Exists(pidFile), "Host exited before publishing the child PID.");
-            child = Process.GetProcessById(int.Parse(File.ReadAllText(pidFile)));
+            // The host creates the pid file before writing the PID, so the spin must wait for
+            // parseable content, not just existence — otherwise a fast reader observes an empty
+            // file and int.Parse throws (same race as in StartupHealthHandoffTests).
+            int childPid = 0;
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                if (host.HasExited) return true;
+                try { return File.Exists(pidFile) && int.TryParse(File.ReadAllText(pidFile), out childPid); }
+                catch (IOException) { return false; }
+            }, TimeSpan.FromSeconds(10)));
+            Assert.True(childPid > 0, "Host exited before publishing the child PID.");
+            child = Process.GetProcessById(childPid);
             Stop(host);
             Assert.Equal("Pending", ReadStatusInNewProcess(id));
             Assert.False(child.HasExited);

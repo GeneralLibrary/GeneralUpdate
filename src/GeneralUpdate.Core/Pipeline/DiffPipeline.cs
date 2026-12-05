@@ -10,6 +10,7 @@ using GeneralUpdate.Core.FileSystem;
 using GeneralUpdate.Core.HashAlgorithms;
 using GeneralUpdate.Core.JsonContext;
 using GeneralUpdate.Core.Models;
+using GeneralUpdate.Differential;
 using GeneralUpdate.Differential.Abstractions;
 using GeneralUpdate.Differential.Differ;
 
@@ -78,18 +79,19 @@ public class DiffPipeline
 
     private const string PatchExtension = ".patch";
     private const string DeleteListFileName = "generalupdate.delete.json";
+    private const string BundleFileName = "generalupdate.gubundle";
 
     /// <summary>
     /// Initializes a new pipeline instance with default options, default binary differ
-    /// (<see cref="StreamingHdiffDiffer"/>), and default matchers.
+    /// (<see cref="BlockHashDiffer"/>), and default matchers.
     /// </summary>
     /// <remarks>
     /// This constructor is suitable for most scenarios and requires no additional configuration.
     /// The default parallelism is 2 (via <see cref="DiffPipelineOptions"/> defaults),
-    /// and the default binary differ is <see cref="StreamingHdiffDiffer"/>.
+    /// and the default binary differ is <see cref="BlockHashDiffer"/>.
     /// </remarks>
     public DiffPipeline()
-        : this(new DiffPipelineOptions(), new StreamingHdiffDiffer(), null, null, null)
+        : this(new DiffPipelineOptions(), new BlockHashDiffer(), null, null, null)
     {
     }
 
@@ -102,7 +104,7 @@ public class DiffPipeline
     /// the default binary differ algorithm.
     /// </remarks>
     public DiffPipeline(DiffPipelineOptions options)
-        : this(options, new StreamingHdiffDiffer(), null, null, null)
+        : this(options, new BlockHashDiffer(), null, null, null)
     {
     }
 
@@ -211,6 +213,13 @@ public class DiffPipeline
         var reporter = progress ?? _progress;
         ValidateDirectories(sourcePath, targetPath, patchPath);
 
+        // Relative directories are accepted, but everything downstream (the directory comparison in
+        // the storage layer, the relative path handed to the fallback, bundle packing) needs
+        // canonical paths: the storage layer resolves paths through URIs, which reject relative roots.
+        sourcePath = Path.GetFullPath(sourcePath);
+        targetPath = Path.GetFullPath(targetPath);
+        patchPath = Path.GetFullPath(patchPath);
+
         var comparisonResult = _cleanMatcher.Compare(sourcePath, targetPath);
         var differentFiles = comparisonResult.DifferentNodes.ToList();
         var leftNodes = comparisonResult.LeftNodes.ToList();
@@ -219,6 +228,8 @@ public class DiffPipeline
         if (total == 0)
         {
             reporter?.Report(DiffProgress.Complete(0));
+            if (_options.ProduceBundle)
+                await WrapIntoBundle(patchPath, targetPath, cancellationToken);
             return;
         }
 
@@ -242,6 +253,25 @@ public class DiffPipeline
                         ValidateFileSize(oldFile.FullName, file.FullName);
                         var tempPatchPath = Path.Combine(tempDir, $"{file.Name}{PatchExtension}");
                         await _binaryDiffer.CleanAsync(oldFile.FullName, file.FullName, tempPatchPath, cancellationToken);
+
+                        // Ship the new-version file verbatim when the patch barely saves anything.
+                        // Never for blacklisted formats (.pdb, .json, ...): Dirty does not copy those
+                        // into the application directory, so the patch is their only delivery path
+                        // and discarding it would silently leave the file at its old version.
+                        var ratio = _options.MinSavingsRatio;
+                        var extension = Path.GetExtension(file.FullName);
+                        if (ratio > 0 && !BlackDefaults.DefaultFormats.Contains(extension))
+                        {
+                            var patchLength = new FileInfo(tempPatchPath).Length;
+                            var originalLength = new FileInfo(file.FullName).Length;
+                            if (patchLength >= originalLength * (1 - ratio))
+                            {
+                                File.Delete(tempPatchPath);
+                                File.Copy(file.FullName, Path.Combine(tempDir, file.Name), overwrite: true);
+                                GeneralTracer.Warn(
+                                    $"DiffPipeline: patch for '{file.Name}' saves less than {ratio:P0}; shipping the full file instead.");
+                            }
+                        }
                     }
                 }
                 else
@@ -278,6 +308,9 @@ public class DiffPipeline
         }
 
         reporter?.Report(DiffProgress.Complete(total));
+
+        if (_options.ProduceBundle)
+            await WrapIntoBundle(patchPath, targetPath, cancellationToken);
     }
 
     /// <summary>
@@ -329,6 +362,12 @@ public class DiffPipeline
         var reporter = progress ?? _progress;
         if (!Directory.Exists(appPath) || !Directory.Exists(patchPath)) return;
 
+        // Canonical paths, see CleanAsync: the storage layer cannot deal with relative roots.
+        appPath = Path.GetFullPath(appPath);
+        patchPath = Path.GetFullPath(patchPath);
+
+        await MaterializeBundleIfNeeded(patchPath, cancellationToken);
+
         var skipDirectory = BlackDefaults.DefaultDirectories;
         var patchFiles = StorageManager.GetAllFiles(patchPath, skipDirectory).ToList();
         var oldFiles = StorageManager.GetAllFiles(appPath, skipDirectory).ToList();
@@ -361,7 +400,7 @@ public class DiffPipeline
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await ApplyPatch(pair.OldFile.FullName, pair.PatchFile.FullName, cancellationToken);
+                await ApplyPatch(appPath, pair.OldFile.FullName, pair.PatchFile.FullName, cancellationToken);
 
                 int done = Interlocked.Increment(ref completed);
                 reporter?.Report(new DiffProgress(done, total, pair.OldFile.Name));
@@ -391,6 +430,7 @@ public class DiffPipeline
     /// <summary>
     /// Safely applies a single patch file to the corresponding application file using a temporary file strategy.
     /// </summary>
+    /// <param name="appPath">The application installation directory containing <paramref name="appFilePath"/> (used to compute the relative path passed to the fallback callback).</param>
     /// <param name="appFilePath">The full path to the application file to update.</param>
     /// <param name="patchFilePath">The full path to the patch file.</param>
     /// <param name="ct">The cancellation token.</param>
@@ -403,8 +443,10 @@ public class DiffPipeline
     ///         (file name format: <c>{randomFileName}_{originalFileName}</c>).</description></item>
     ///   <item><description>Calls <see cref="IBinaryDiffer.DirtyAsync"/> to apply the patch to the original file,
     ///         writing output to the temporary file.</description></item>
-    ///   <item><description>If the patch application succeeds, deletes the original file and moves the temporary
-    ///         file to the original file location.</description></item>
+    ///   <item><description>If the patch fails an integrity check (see <see cref="PatchException"/>) and
+    ///         <see cref="DiffPipelineOptions.FullFileFallback"/> is configured, the full file is obtained via
+    ///         the callback and written to the temporary file instead; otherwise the exception propagates.</description></item>
+    ///   <item><description>If the temporary file exists, atomically replaces the original file with it.</description></item>
     /// </list>
     /// </para>
     /// <para>
@@ -412,7 +454,7 @@ public class DiffPipeline
     /// patch application, the original file is not corrupted or lost.
     /// </para>
     /// </remarks>
-    private async Task ApplyPatch(string appFilePath, string patchFilePath, CancellationToken ct)
+    private async Task ApplyPatch(string appPath, string appFilePath, string patchFilePath, CancellationToken ct)
     {
         if (!File.Exists(appFilePath) || !File.Exists(patchFilePath)) return;
 
@@ -422,7 +464,25 @@ public class DiffPipeline
 
         try
         {
-            await _binaryDiffer.DirtyAsync(appFilePath, tempPath, patchFilePath, ct);
+            try
+            {
+                await _binaryDiffer.DirtyAsync(appFilePath, tempPath, patchFilePath, ct);
+            }
+            catch (PatchException ex) when (_options.FullFileFallback != null)
+            {
+                // The patch (or the local base file) failed an integrity check — applying it any
+                // further would leave a corrupt file. Degrade to the full file supplied by the
+                // caller; the original file is still untouched at this point.
+                var relativePath = GetAppRelativePath(appPath, appFilePath);
+                GeneralTracer.Warn(
+                    $"DiffPipeline: patch for '{relativePath}' failed integrity verification ({ex.GetType().Name}); " +
+                    "falling back to the full file.");
+                var fullFilePath = await _options.FullFileFallback(relativePath, ct);
+                if (string.IsNullOrWhiteSpace(fullFilePath) || !File.Exists(fullFilePath))
+                    throw new InvalidOperationException(
+                        $"Full-file fallback returned no usable file for '{relativePath}'.", ex);
+                File.Copy(fullFilePath, tempPath, overwrite: true);
+            }
 
             if (File.Exists(tempPath))
             {
@@ -461,6 +521,131 @@ public class DiffPipeline
             throw;
         }
     }
+
+    /// <summary>
+    /// Packs the patch directory into a single <see cref="BundleFileName"/> container
+    /// (<c>*.patch</c> files become patch entries; the delete manifest and new/unknown files
+    /// become raw entries). The container carries per-entry and whole-package SHA256 protection.
+    /// On success the loose files are removed so clients download exactly one file.
+    /// </summary>
+    private async Task WrapIntoBundle(string patchPath, string targetPath, CancellationToken cancellationToken)
+    {
+        var bundlePath = Path.Combine(patchPath, BundleFileName);
+        var files = StorageManager.GetAllFiles(patchPath, BlackDefaults.DefaultDirectories)
+            .Where(f => !f.Name.Equals(BundleFileName, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (files.Count == 0)
+            return;
+
+            var hashAlgorithm = new Sha256HashAlgorithm();
+            using var writer = new BundleWriter();
+            var packed = new List<string>();
+            foreach (var file in files)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var relativePath = GetAppRelativePath(patchPath, file.FullName);
+                // AddAsync consumes and disposes the payload; the using covers the argument
+                // validation that runs before it takes ownership.
+                using var payload = file.OpenRead();
+                if (file.Extension.Equals(PatchExtension, StringComparison.OrdinalIgnoreCase))
+            {
+                // Patch entry: the expected target SHA comes from the corresponding new-version file.
+                var targetFile = Path.Combine(targetPath,
+                    relativePath.Substring(0, relativePath.Length - PatchExtension.Length)
+                        .Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(targetFile))
+                    throw new FileNotFoundException(
+                        $"Bundle packing: no new-version file corresponds to patch '{relativePath}'.", targetFile);
+
+                await writer.AddAsync(relativePath, payload, hashAlgorithm.ComputeHash(targetFile),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await writer.AddAsync(relativePath, payload, isRaw: true, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            packed.Add(file.FullName);
+        }
+
+        using (var output = File.Create(bundlePath))
+            writer.WriteTo(output);
+
+        // Only the container remains so clients download exactly one file. Removal is best-effort:
+        // a locked leftover does not invalidate the bundle (Dirty overwrites loose copies anyway).
+        foreach (var path in packed)
+        {
+            try { File.Delete(path); }
+            catch (Exception ex)
+            {
+                GeneralTracer.Warn($"DiffPipeline: could not remove loose file '{path}' after bundling. {ex.Message}");
+            }
+        }
+    }
+
+        /// <summary>
+        /// When the patch directory contains a <see cref="BundleFileName"/> container, verifies its
+        /// package hash and materializes the original loose layout (patches, new files, delete
+        /// manifest) so the rest of the dirty flow runs unchanged. Materialization is confined to
+        /// <paramref name="patchPath"/> and verifies every entry's SHA256; it overwrites existing
+        /// loose copies — the bundle is the source of truth in bundle mode.
+        /// </summary>
+        private static async Task MaterializeBundleIfNeeded(string patchPath, CancellationToken cancellationToken)
+        {
+            var bundlePath = Path.Combine(patchPath, BundleFileName);
+            if (!File.Exists(bundlePath))
+                return;
+
+            try
+            {
+                using var reader = BundleReader.OpenFile(bundlePath);
+                await reader.ExtractToDirectoryAsync(patchPath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (PatchException ex)
+            {
+                // The bundle is the whole download and it is unusable. Log before rethrowing: at
+                // this point not a single application file has been touched.
+                GeneralTracer.Error(
+                    $"DiffPipeline: bundle '{bundlePath}' is unusable, no application file has been modified. {ex.Message}", ex);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Computes the application-relative path for a file, with forward-slash separators and no URL
+        /// escaping on every target framework — the stable contract passed to
+        /// <see cref="DiffPipelineOptions.FullFileFallback"/> (directly usable as a URL fragment).
+        /// </summary>
+        /// <exception cref="ArgumentException">Thrown (netstandard2.0 builds) when the file is not located under the root.</exception>
+        private static string GetAppRelativePath(string appPath, string appFilePath)
+        {
+#if NET6_0_OR_GREATER
+            var relative = Path.GetRelativePath(appPath, appFilePath);
+#else
+            // netstandard2.0 has no Path.GetRelativePath, and URI arithmetic is not a substitute:
+            // it rejects relative roots (".\app") and unescaped Unix roots, and rewrites paths that
+            // contain '#', '%' or '?'. Derive the path textually from canonicalised paths instead.
+            var root = Path.GetFullPath(appPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var full = Path.GetFullPath(appFilePath);
+            var comparison = Path.DirectorySeparatorChar == '\\'
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            bool isUnderRoot = full.StartsWith(root, comparison)
+                               && full.Length > root.Length
+                               && (full[root.Length] == Path.DirectorySeparatorChar
+                                   || full[root.Length] == Path.AltDirectorySeparatorChar);
+            if (!isUnderRoot)
+            {
+                throw new ArgumentException(
+                    $"'{appFilePath}' is not located under '{appPath}'.", nameof(appFilePath));
+            }
+
+            var relative = full.Substring(root.Length + 1);
+#endif
+            return relative.Replace('\\', '/');
+        }
 
     /// <summary>
     /// Processes the deletion manifest (generalupdate.delete.json) and removes obsolete files from the application directory.
@@ -552,6 +737,7 @@ public class DiffPipeline
             {
                 var extensionName = Path.GetExtension(file.FullName);
                 if (BlackDefaults.DefaultFormats.Contains(extensionName)) continue;
+                if (file.Name.Equals(BundleFileName, StringComparison.OrdinalIgnoreCase)) continue; // container, not installable content
 
                 // Compute the relative path by stripping the patch directory prefix.
                 // Using StartsWith + Substring instead of string.Replace to avoid

@@ -13,7 +13,9 @@ namespace GeneralUpdate.Differential.Abstractions
     {
         /// <summary>
         /// The format identifier byte written into the patch header for version detection.
-        /// 0x00 = BZip2 (legacy BSDIFF), 0x01 = Deflate, 0x02 = Brotli (.NET 6+), 0x03+ = reserved.
+        /// 0x00 = BZip2 (legacy BSDIFF), 0x01 = Deflate, 0x02 = Brotli (.NET 6+), 0x03 = LZMA.
+        /// Values 0x04-0x7F are reserved. The differs store this id with bit 7 set (the integrity
+        /// footer flag), so keep custom identifiers within 0x00-0x7F.
         /// </summary>
         byte FormatVersion { get; }
 

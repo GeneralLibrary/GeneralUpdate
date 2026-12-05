@@ -225,7 +225,7 @@ public class ComprehensiveDifferentialTests : IDisposable
         File.WriteAllText(oldFile, oldContent);
         File.WriteAllText(newFile, newContent);
 
-        var differ = new StreamingHdiffDiffer();
+        var differ = new BlockHashDiffer();
 
         await differ.CleanAsync(oldFile, newFile, patchFile);
         Assert.True(File.Exists(patchFile));
@@ -257,7 +257,7 @@ public class ComprehensiveDifferentialTests : IDisposable
         File.WriteAllBytes(oldFile, oldData);
         File.WriteAllBytes(newFile, newData);
 
-        var differ = new StreamingHdiffDiffer();
+        var differ = new BlockHashDiffer();
 
         await differ.CleanAsync(oldFile, newFile, patchFile);
         await differ.DirtyAsync(oldFile, restoredFile, patchFile);
@@ -274,7 +274,7 @@ public class ComprehensiveDifferentialTests : IDisposable
         File.WriteAllBytes(emptyFile, []);
         File.WriteAllBytes(nonEmptyFile, new byte[2048]);
 
-        var differ = new StreamingHdiffDiffer();
+        var differ = new BlockHashDiffer();
 
         // Empty -> Non-empty
         await differ.CleanAsync(emptyFile, nonEmptyFile, patchFile);
@@ -300,7 +300,7 @@ public class ComprehensiveDifferentialTests : IDisposable
         new Random(7).NextBytes(data);
         File.WriteAllBytes(file, data);
 
-        var differ = new StreamingHdiffDiffer();
+        var differ = new BlockHashDiffer();
         await differ.CleanAsync(file, file, patchFile);
 
         var restored = Path.Combine(_testDir, "restored.bin");
@@ -348,7 +348,7 @@ public class ComprehensiveDifferentialTests : IDisposable
         File.WriteAllBytes(oldFile, oldData);
         File.WriteAllBytes(newFile, newData);
 
-        var differ = new StreamingHdiffDiffer();
+        var differ = new BlockHashDiffer();
         var sw = Stopwatch.StartNew();
 
         await differ.CleanAsync(oldFile, newFile, patchFile);
@@ -771,7 +771,7 @@ public class ComprehensiveDifferentialTests : IDisposable
         File.WriteAllBytes(oldFile, oldData);
         File.WriteAllBytes(newFile, newData);
 
-        var differ = new StreamingHdiffDiffer();
+        var differ = new BlockHashDiffer();
         var sw = Stopwatch.StartNew();
 
         await differ.CleanAsync(oldFile, newFile, patchFile);
