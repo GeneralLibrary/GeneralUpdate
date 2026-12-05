@@ -67,6 +67,18 @@ public class PipelineContext
     public Func<DriverInfo, string, CancellationToken, Task<bool>>? BackupInstalledDriverHook { get; set; }
 
     /// <summary>
+    /// Keeps the backup of this update safe from retention while the update runs, so that a
+    /// rollback still finds it. Set by the backup step once the backup exists; disposed by
+    /// <see cref="BaseDriverUpdater"/> when the update has ended, whatever its outcome.
+    /// </summary>
+    public IDisposable? BackupRetention { get; set; }
+
+    /// <summary>
+    /// Set when the install step begins: from there on an update has something to roll back.
+    /// </summary>
+    public bool InstallStarted { get; set; }
+
+    /// <summary>
     /// A mutable bag of key-value pairs for steps to share intermediate data.
     /// Example: the backup step stores the backup path here, the rollback step reads it.
     /// </summary>

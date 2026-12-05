@@ -1,14 +1,14 @@
 using System.Runtime.Versioning;
-using GeneralUpdate.Drivelution;
 using GeneralUpdate.Drivelution.Abstractions;
 using GeneralUpdate.Drivelution.Abstractions.Exceptions;
+using GeneralUpdate.Drivelution.Core.Utilities;
 
 namespace GeneralUpdate.Drivelution.Linux.Implementation;
 
 /// <summary>
-/// Linux驱动备份实现：备份驱动包（.deb/.rpm 单文件；.ko 及其同目录配套文件）。
-/// Linux driver backup: copies the driver package (single .deb/.rpm file, or a .ko plus its
-/// sibling package files).
+/// Linux驱动备份实现：备份驱动包（.deb/.rpm 单文件；.ko 及其所在目录下全部文件，含子目录；或 DKMS 源码树）。
+/// Linux driver backup: copies the driver package — a .deb/.rpm file as it is, a kernel module
+/// together with every file and subdirectory next to it, or a DKMS source tree.
 /// </summary>
 [SupportedOSPlatform("linux")]
 public class LinuxDriverBackup : IDriverBackup
@@ -23,47 +23,41 @@ public class LinuxDriverBackup : IDriverBackup
         string backupPath,
         CancellationToken cancellationToken = default)
     {
+        GeneralTracer.Info($"Backing up driver package of {sourcePath} to {backupPath}");
+
         try
         {
             if (!File.Exists(sourcePath) && !Directory.Exists(sourcePath))
             {
-                throw new FileNotFoundException($"Source not found: {sourcePath}");
+                throw new DriverBackupException($"Failed to backup driver: source not found: {sourcePath}") { CanRetry = false };
             }
 
-            Directory.CreateDirectory(backupPath);
-
-            if (Directory.Exists(sourcePath))
+            // A .deb/.rpm package installs on its own: it is backed up as the single file it is.
+            var isPackageFile = !Directory.Exists(sourcePath)
+                                && Path.GetExtension(sourcePath).ToLowerInvariant() is ".deb" or ".rpm";
+            if (isPackageFile)
             {
-                await Task.Run(() => CopyDirectory(sourcePath, backupPath), cancellationToken);
-                GeneralTracer.Info($"Backup completed: {backupPath}");
+                await DriverBackupFiles.CopyFileAsync(
+                    sourcePath, Path.Combine(backupPath, Path.GetFileName(sourcePath)), cancellationToken);
+                GeneralTracer.Info($"Backup completed: {backupPath} ({Path.GetFileName(sourcePath)})");
                 return true;
             }
 
-            var extension = Path.GetExtension(sourcePath).ToLowerInvariant();
-            if (extension is ".deb" or ".rpm")
-            {
-                // Package files are self-contained.
-                var target = Path.Combine(backupPath, Path.GetFileName(sourcePath));
-                await CopyFileAsync(sourcePath, target, cancellationToken);
-            }
-            else
-            {
-                // Kernel module: copy the module plus sibling package files so the backup is
-                // self-sufficient.
-                var sourceDir = Path.GetDirectoryName(Path.GetFullPath(sourcePath))!;
-                foreach (var file in Directory.GetFiles(sourceDir))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var target = Path.Combine(backupPath, Path.GetFileName(file));
-                    await CopyFileAsync(file, target, cancellationToken);
-                }
-            }
-
-            GeneralTracer.Info($"Backup completed: {backupPath}");
+            // A kernel module is loaded with the files it ships with, a source tree needs all of
+            // itself: the package around the source is backed up.
+            var packageRoot = DriverBackupFiles.GetPackageRoot(sourcePath);
+            DriverBackupFiles.EnsureBackupIsSeparate(backupPath, packageRoot);
+            var files = await DriverBackupFiles.CopyTreeAsync(packageRoot, backupPath, cancellationToken);
+            GeneralTracer.Info($"Backup completed: {backupPath} ({files} file(s))");
             return true;
         }
         catch (OperationCanceledException)
         {
+            throw;
+        }
+        catch (DriverBackupException)
+        {
+            // Already what callers expect; a configuration error keeps its non-retryable verdict.
             throw;
         }
         catch (Exception ex)
@@ -79,25 +73,11 @@ public class LinuxDriverBackup : IDriverBackup
         string targetPath,
         CancellationToken cancellationToken = default)
     {
+        GeneralTracer.Info($"Restoring driver from {backupPath} to {targetPath}");
+
         try
         {
-            if (!File.Exists(backupPath) && !Directory.Exists(backupPath))
-            {
-                throw new FileNotFoundException($"Backup not found: {backupPath}");
-            }
-
-            var targetDir = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(targetDir) && !Directory.Exists(targetDir))
-            {
-                Directory.CreateDirectory(targetDir);
-            }
-
-            if (File.Exists(targetPath))
-            {
-                File.Move(targetPath, $"{targetPath}.old", true);
-            }
-
-            await CopyFileAsync(backupPath, targetPath, cancellationToken);
+            await DriverBackupFiles.RestoreAsync(backupPath, targetPath, cancellationToken);
 
             GeneralTracer.Info("Restore completed");
             return true;
@@ -142,27 +122,5 @@ public class LinuxDriverBackup : IDriverBackup
                 return false;
             }
         }, cancellationToken);
-    }
-
-    private static async Task CopyFileAsync(string source, string target, CancellationToken cancellationToken)
-    {
-        await using var sourceStream = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true);
-        await using var destinationStream = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
-        await sourceStream.CopyToAsync(destinationStream, cancellationToken);
-    }
-
-    private static void CopyDirectory(string sourceDir, string targetDir)
-    {
-        Directory.CreateDirectory(targetDir);
-
-        foreach (var file in Directory.GetFiles(sourceDir))
-        {
-            File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), overwrite: true);
-        }
-
-        foreach (var dir in Directory.GetDirectories(sourceDir))
-        {
-            CopyDirectory(dir, Path.Combine(targetDir, Path.GetFileName(dir)));
-        }
     }
 }

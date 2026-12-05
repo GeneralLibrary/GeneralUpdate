@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using GeneralUpdate.Drivelution;
 using GeneralUpdate.Drivelution.Abstractions;
+using GeneralUpdate.Drivelution.Abstractions.Configuration;
 using GeneralUpdate.Drivelution.Abstractions.Models;
 using GeneralUpdate.Drivelution.Core.Network;
 using GeneralUpdate.Drivelution.Core.Utilities;
@@ -197,8 +198,18 @@ internal static class DefaultPipelineSteps
                 context.Result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] WARNING: SkipSignatureValidation ignored ({reason})");
             }
 
-            if (!skipSignature && driver.TrustedPublishers.Count > 0)
+            // Signature validation runs whenever signer trust is configured for the driver — in
+            // its own publisher list, or in the options for this platform. Trust that is
+            // configured but never consulted would silently accept every package.
+            var trustOnlyInOptions = driver.TrustedPublishers.Count == 0 && HasTrustedSigners(driver, context.Options);
+            if (!skipSignature && HasTrustedSigners(driver, context.Options))
             {
+                if (trustOnlyInOptions)
+                {
+                    GeneralTracer.Info("Signature validation uses the signer trust from DrivelutionOptions; the driver lists no publishers of its own.");
+                    context.Result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Signature validation uses the trust configured in the options");
+                }
+
                 if (!await validator.ValidateSignatureAsync(
                         driver.FilePath,
                         driver.TrustedPublishers,
@@ -265,6 +276,11 @@ internal static class DefaultPipelineSteps
                     return PipelineResult.Fail("Failed to create driver backup");
                 }
 
+                // From here on a rollback may need this backup, so retention must leave it alone
+                // while the update runs. Pinned before the manifest goes in — the manifest is
+                // what makes a backup eligible for a purge — so there is no gap in between.
+                context.BackupRetention = BackupManifestStore.Pin(backupDirectory);
+
                 WriteManifest(context, backupDirectory, source);
 
                 context.Result.BackupPath = backupDirectory;
@@ -287,6 +303,7 @@ internal static class DefaultPipelineSteps
             {
                 context.Result.Status = UpdateStatus.Updating;
                 context.Result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Installing driver");
+                context.InstallStarted = true;
 
                 await installCore(context, ct);
 
@@ -332,6 +349,16 @@ internal static class DefaultPipelineSteps
     private static bool IsSha256(string hashAlgorithm) =>
         hashAlgorithm.Equals("SHA256", StringComparison.OrdinalIgnoreCase) ||
         hashAlgorithm.Equals("SHA-256", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether any signer trust is configured for a driver: its own publisher list, or the trust
+    /// the options hold for the current platform — certificate thumbprints on Windows, GPG keys
+    /// on Linux. Signature validation has nothing to check against otherwise.
+    /// </summary>
+    internal static bool HasTrustedSigners(DriverInfo driver, DrivelutionOptions options) =>
+        driver.TrustedPublishers.Count > 0
+        || (OperatingSystem.IsWindows() && options.TrustedCertificateThumbprints.Count > 0)
+        || (OperatingSystem.IsLinux() && options.TrustedGpgKeys.Count > 0);
 
     internal static InstalledDriverInfo? FindInstalledMatch(List<InstalledDriverInfo> installed, DriverInfo driver)
     {

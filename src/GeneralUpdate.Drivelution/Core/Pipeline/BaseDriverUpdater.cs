@@ -11,7 +11,8 @@ namespace GeneralUpdate.Drivelution.Core.Pipeline;
 /// <summary>
 /// Abstract base class for platform-specific driver updaters.
 /// Provides the unified update pipeline with download, version check, retry, timeout, progress
-/// reporting, automatic rollback, restart orchestration, and backup maintenance.
+/// reporting, automatic rollback, restart orchestration, and backup maintenance. The rollback
+/// runs whenever an update fails, is interrupted or cancelled after its install step began.
 /// Subclasses implement <see cref="InstallCoreAsync"/>, <see cref="GetInstalledDriversAsync"/>
 /// and optionally override verify/backup/rollback hooks.
 /// </summary>
@@ -171,8 +172,20 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                         GeneralTracer.Error($"Driver update timed out: {driverInfo.Name}");
                     }
 
+                    // The step was cut short; what the update had changed so far is undone.
+                    await TryRollbackAsync(context, result, strategy);
+
                     result.EndTime = DateTime.UtcNow;
                     return result;
+                }
+                catch (Exception ex)
+                {
+                    // A step that throws failed just like one that returns Fail, and gets the
+                    // same rollback. The exception itself still reaches the handler below, so
+                    // the error it carries is what gets reported.
+                    result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] FAILED at step '{step.StepName}': {ex.Message}");
+                    await TryRollbackAsync(context, result, strategy);
+                    throw;
                 }
 
                 executedSteps++;
@@ -253,33 +266,16 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                     };
                 }
 
-                // Attempt rollback (real restore) if a backup exists.
-                var backupPath = result.BackupPath;
-                context.Bag.TryGetValue("BackupPath", out var bagPath);
-                backupPath ??= bagPath?.ToString();
-
-                if (!string.IsNullOrEmpty(backupPath) && !strategy.DryRun)
+                // A failed step gets the update rolled back from its backup.
+                if (await TryRollbackAsync(context, result, strategy))
                 {
-                    result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Attempting rollback");
-
-                    // Use a fresh CancellationToken for rollback — the linked token may be cancelled by timeout.
-                    var rolledBack = await RollbackAsync(backupPath, CancellationToken.None);
-                    if (rolledBack)
-                    {
-                        result.RolledBack = true;
-                        result.Status = UpdateStatus.RolledBack;
-                        result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Rollback completed");
-                    }
-                    else
-                    {
-                        result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Rollback failed");
-                    }
+                    result.Status = UpdateStatus.RolledBack;
                 }
             }
         }
         catch (Exception ex)
         {
-            GeneralTracer.Error($"Unexpected error during driver update: {ex}", ex);
+            GeneralTracer.Error($"Driver update failed at a pipeline step: {ex}", ex);
             result.Success = false;
             result.Status = UpdateStatus.Failed;
             result.Error = MapExceptionToErrorInfo(ex);
@@ -287,6 +283,10 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
         }
         finally
         {
+            // The update is over, whatever its outcome: retention may take the backup again.
+            context.BackupRetention?.Dispose();
+            context.BackupRetention = null;
+
             result.EndTime = DateTime.UtcNow;
             GeneralTracer.Info($"Driver update finished. Duration={result.DurationMs}ms, Success={result.Success}, Status={result.Status}");
 
@@ -340,7 +340,7 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
                 }
             }
 
-            if (driverInfo.TrustedPublishers.Count > 0)
+            if (DefaultPipelineSteps.HasTrustedSigners(driverInfo, _options))
             {
                 if (!await _validator.ValidateSignatureAsync(
                         driverInfo.FilePath,
@@ -745,6 +745,52 @@ public abstract class BaseDriverUpdater : IGeneralDrivelution
     }
 
     private static string driverModeName(RestartMode mode) => mode.ToString();
+
+    /// <summary>
+    /// Undoes an update that failed, was interrupted or cancelled once its install step had
+    /// begun, from the backup the update made. Returns whether the rollback succeeded; a
+    /// rollback that itself throws is traced and reported as a failed one, so it never hides
+    /// the failure that caused it.
+    /// </summary>
+    private async Task<bool> TryRollbackAsync(PipelineContext context, UpdateResult result, UpdateStrategy strategy)
+    {
+        if (strategy.DryRun || !context.InstallStarted)
+            return false;
+
+        var backupPath = result.BackupPath;
+        if (string.IsNullOrEmpty(backupPath) && context.Bag.TryGetValue("BackupPath", out var bagPath))
+            backupPath = bagPath?.ToString();
+        if (string.IsNullOrEmpty(backupPath))
+        {
+            GeneralTracer.Warn($"Cannot roll back the driver update of {context.DriverInfo.Name}: no backup was made.");
+            return false;
+        }
+
+        result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Attempting rollback");
+        GeneralTracer.Warn($"Rolling back the driver update of {context.DriverInfo.Name} from {backupPath}.");
+
+        try
+        {
+            // A fresh token: the linked one may be cancelled by the very timeout being handled.
+            if (await RollbackAsync(backupPath, CancellationToken.None))
+            {
+                result.RolledBack = true;
+                result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Rollback completed");
+                GeneralTracer.Info($"Rollback of the driver update of {context.DriverInfo.Name} completed.");
+                return true;
+            }
+
+            GeneralTracer.Error(
+                $"Rollback of the driver update of {context.DriverInfo.Name} failed; the system may be left with a partially applied update.");
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Error($"Rollback of the driver update of {context.DriverInfo.Name} threw an exception.", ex);
+        }
+
+        result.StepLogs.Add($"[{DateTime.Now:HH:mm:ss}] Rollback failed");
+        return false;
+    }
 
     private async Task CleanupBackupsAsync(PipelineContext context, UpdateResult result)
     {

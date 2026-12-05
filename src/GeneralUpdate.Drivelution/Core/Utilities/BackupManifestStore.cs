@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using GeneralUpdate.Drivelution.Abstractions.Models;
@@ -16,10 +17,69 @@ internal sealed partial class DrivelutionJsonContext : JsonSerializerContext;
 /// <summary>
 /// Reads and writes <see cref="BackupManifest"/> files, lists backups under a root, and purges old ones.
 /// A backup is recognized by the presence of <see cref="BackupManifest.ManifestFileName"/> in its directory;
-/// directories without a manifest are never touched by purge operations.
+/// directories without a manifest are never touched by purge operations. A backup that a running
+/// update still depends on (<see cref="Pin"/>) is not purged either.
 /// </summary>
 public static class BackupManifestStore
 {
+    /// <summary>
+    /// The backups a running update may still roll back to: canonical directory → number of
+    /// owners. Process-wide, because the parallel updates that contend for a root share it.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, int> InUse =
+        new(StringComparer.FromComparison(BackupPaths.Comparison));
+
+    /// <summary>
+    /// Keeps a backup from being purged while a running update may still roll back to it. Dispose
+    /// the returned handle when the update has ended.
+    /// </summary>
+    /// <param name="backupDirectory">The backup directory.</param>
+    /// <returns>The handle that ends the protection.</returns>
+    public static IDisposable Pin(string backupDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(backupDirectory);
+
+        var key = BackupPaths.Canonicalize(backupDirectory);
+        InUse.AddOrUpdate(key, 1, static (_, owners) => owners + 1);
+        return new BackupPin(key);
+    }
+
+    /// <summary>
+    /// Whether a <see cref="Pin"/> is currently held for the backup directory.
+    /// </summary>
+    public static bool IsPinned(string backupDirectory) =>
+        InUse.ContainsKey(BackupPaths.Canonicalize(backupDirectory));
+
+    private static void Release(string key)
+    {
+        while (InUse.TryGetValue(key, out var owners))
+        {
+            // Each step is conditional on the count it read, so concurrent holders cannot race.
+            if (owners <= 1)
+            {
+                if (InUse.TryRemove(new KeyValuePair<string, int>(key, owners)))
+                    break;
+            }
+            else if (InUse.TryUpdate(key, owners - 1, owners))
+            {
+                break;
+            }
+        }
+    }
+
+    private sealed class BackupPin(string key) : IDisposable
+    {
+        private bool _released;
+
+        public void Dispose()
+        {
+            if (_released)
+                return;
+            _released = true;
+            Release(key);
+        }
+    }
+
     /// <summary>
     /// Writes a manifest into the backup directory.
     /// </summary>
@@ -82,6 +142,7 @@ public static class BackupManifestStore
 
     /// <summary>
     /// Deletes the oldest manifest-backed backups, keeping the most recent <paramref name="keep"/>.
+    /// A backup that is pinned for a running update is left alone, whatever its age.
     /// Returns the number of deleted backups.
     /// </summary>
     public static int Purge(string backupRoot, int keep)
@@ -94,6 +155,14 @@ public static class BackupManifestStore
 
         foreach (var manifest in backups.Skip(keep))
         {
+            if (IsPinned(manifest.BackupDirectory))
+            {
+                // The update that made it may still roll back to it; the next purge after that
+                // update ends takes it.
+                GeneralTracer.Info($"BackupManifestStore: keeping backup '{manifest.BackupDirectory}' ({manifest.DriverName}); a running update may still roll back to it.");
+                continue;
+            }
+
             try
             {
                 if (Directory.Exists(manifest.BackupDirectory))

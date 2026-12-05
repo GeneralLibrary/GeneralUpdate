@@ -1,4 +1,5 @@
 using GeneralUpdate.Drivelution.Core.Pipeline;
+using GeneralUpdate.Drivelution.Abstractions.Configuration;
 using GeneralUpdate.Drivelution.Abstractions.Models;
 using GeneralUpdate.Drivelution.Abstractions;
 using Moq;
@@ -10,7 +11,7 @@ namespace DrivelutionTest.Pipeline;
 /// 分支覆盖点:
 /// - CreateValidateStep: 文件不存在 -> Fail, Hash验证失败 -> Fail, 签名验证失败 -> Fail, 兼容性失败 -> Fail
 /// - CreateValidateStep: SkipHashValidation/SkipSignatureValidation 在非调试会话中被忽略（仍然验证 + 记录警告）
-/// - CreateValidateStep: 空Hash跳过, TrustedPublishers为空跳过签名验证
+/// - CreateValidateStep: 空Hash跳过, TrustedPublishers为空且选项中未配置信任时跳过签名验证; 仅选项中配置信任时仍验证
 /// - CreateValidateStep: 所有验证通过 -> Ok
 /// - CreateBackupStep: RequireBackup=true执行备份(写manifest), RequireBackup=false跳过
 /// - CreateBackupStep: 备份成功 -> Ok 并设置BackupPath, 备份失败 -> Fail
@@ -140,7 +141,7 @@ public class DefaultPipelineStepsTests
         finally { if (File.Exists(tempFile)) File.Delete(tempFile); }
     }
 
-    [Fact(DisplayName = "CreateValidateStep_TrustedPublishers为空跳过签名验证")]
+    [Fact(DisplayName = "CreateValidateStep_TrustedPublishers为空且未配置其他信任_跳过签名验证")]
     public async Task CreateValidateStep_EmptyTrustedPublishers_SkipsSignatureCheck()
     {
         var tempFile = Path.GetTempFileName();
@@ -158,6 +159,46 @@ public class DefaultPipelineStepsTests
             Assert.True(result.Success);
             mockValidator.Verify(v => v.ValidateSignatureAsync(
                 It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<IEnumerable<string>?>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        finally { if (File.Exists(tempFile)) File.Delete(tempFile); }
+    }
+
+    [Theory(DisplayName = "CreateValidateStep_仅在选项中配置信任_仍按它验证签名")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CreateValidateStep_TrustConfiguredOnlyInOptions_StillValidatesTheSignature(bool signatureValid)
+    {
+        // The options hold signer trust of their own — certificate thumbprints on Windows, GPG
+        // keys on Linux. A driver that lists no publishers is checked against it: trust that is
+        // configured but never consulted would accept every package.
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux())
+            return;
+
+        var tempFile = Path.GetTempFileName();
+        try
+        {
+            var mockValidator = new Mock<IDriverValidator>();
+            mockValidator.Setup(v => v.ValidateIntegrityAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            mockValidator.Setup(v => v.ValidateSignatureAsync(
+                It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<IEnumerable<string>?>(), It.IsAny<CancellationToken>())).ReturnsAsync(signatureValid);
+            mockValidator.Setup(v => v.ValidateCompatibilityAsync(It.IsAny<DriverInfo>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            var driver = CreateDriver(tempFile);
+            driver.TrustedPublishers.Clear();
+            var options = new DrivelutionOptions();
+            if (OperatingSystem.IsWindows())
+                options.TrustedCertificateThumbprints.Add("ABCDEF0123456789ABCDEF0123456789ABCDEF01");
+            else
+                options.TrustedGpgKeys.Add("0123456789ABCDEF0123456789ABCDEF01234567");
+            var context = new PipelineContext(driver, CreateStrategy(), new UpdateResult(), options);
+            var step = DefaultPipelineSteps.CreateValidateStep(mockValidator.Object);
+
+            var result = await step.ExecuteAsync(context, CancellationToken.None);
+
+            Assert.Equal(signatureValid, result.Success);
+            mockValidator.Verify(v => v.ValidateSignatureAsync(
+                tempFile, It.IsAny<IEnumerable<string>>(), It.IsAny<IEnumerable<string>?>(), It.IsAny<CancellationToken>()), Times.Once);
+            Assert.Contains(context.Result.StepLogs, l => l.Contains("trust configured in the options"));
         }
         finally { if (File.Exists(tempFile)) File.Delete(tempFile); }
     }
