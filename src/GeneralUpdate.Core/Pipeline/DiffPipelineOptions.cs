@@ -1,3 +1,7 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
 namespace GeneralUpdate.Core.Pipeline;
 
 /// <summary>
@@ -87,4 +91,67 @@ public sealed class DiffPipelineOptions
     /// </para>
     /// </remarks>
     public long MaxInputFileSize { get; set; } = 0;
+
+    /// <summary>
+    /// Gets or sets the callback used to recover from patch verification failures by downloading
+    /// the full file.
+    /// </summary>
+    /// <value>
+    /// A delegate receiving the target file path <em>relative to the application directory</em>
+    /// and returning the local path of a freshly downloaded full copy of that file, or <c>null</c>
+    /// (default) to disable fallback and let patch failures propagate to the caller.
+    /// </value>
+    /// <remarks>
+    /// <para>
+    /// When a patch fails any integrity check — the local base file does not match the hash the
+    /// patch was generated against (<see cref="GeneralUpdate.Differential.PatchBaseMismatchException"/>),
+    /// the produced file fails verification
+    /// (<see cref="GeneralUpdate.Differential.PatchVerificationException"/>), or the patch itself is
+    /// corrupt (<see cref="GeneralUpdate.Differential.PatchFormatException"/>) — applying it further
+    /// would leave a corrupt file. With this delegate configured, the pipeline downloads the full
+    /// file via the callback and completes the update from that copy instead.
+    /// </para>
+    /// <para>
+    /// The callback owns the download (and may throw to abort the update); the pipeline never
+    /// resolves URLs itself, keeping the pipeline independent of any download implementation.
+    /// </para>
+    /// </remarks>
+    public Func<string, CancellationToken, Task<string>>? FullFileFallback { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <see cref="DiffPipeline.CleanAsync"/> packs the
+    /// patch directory into a single GUBUNDLE1 container file
+    /// (<c>generalupdate.gubundle</c>) instead of leaving loose per-file patches.
+    /// </summary>
+    /// <value>
+    /// <c>true</c> to produce a single <c>generalupdate.gubundle</c> download;
+    /// <c>false</c> (default) keeps the historical loose layout.
+    /// </value>
+    /// <remarks>
+    /// <para>
+    /// In bundle mode the whole patch directory — per-file patches, new/unknown files and the
+    /// delete manifest — is packed into one container with per-entry and whole-package SHA256
+    /// protection, so clients download exactly one file. On the client,
+    /// <see cref="DiffPipeline.DirtyAsync"/> detects a bundle in the patch directory, verifies the
+    /// package hash, materializes the original loose layout and proceeds with the standard flow
+    /// (footer verification and full-file fallback included).
+    /// </para>
+    /// <para>
+    /// Bundles require GeneralUpdate.Differential/Core 10.6.0+ on both the packing and the
+    /// applying side; older clients cannot read the container.
+    /// </para>
+    /// </remarks>
+    public bool ProduceBundle { get; set; }
+
+    /// <summary>
+    /// Gets or sets the minimum relative size savings a patch must offer before it is worth
+    /// shipping. Expressed as a fraction of the original file size (0.05 = the patch must be
+    /// smaller than 90% of the file); 0 disables the check (default).
+    /// </summary>
+    /// <remarks>
+    /// When a generated patch is not small enough, it is discarded and the new-version file is
+    /// shipped verbatim instead (the client receives it as an unknown/new file). This avoids
+    /// patches whose download barely beats the full file.
+    /// </remarks>
+    public double MinSavingsRatio { get; set; }
 }

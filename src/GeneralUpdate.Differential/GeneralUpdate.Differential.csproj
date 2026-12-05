@@ -5,7 +5,7 @@
     <RepositoryUrl>https://github.com/JusterZhu/GeneralUpdate</RepositoryUrl>
     <Description>Binary diff/patch algorithms (BSDIFF, HDiffPatch) with Brotli compression for generating and applying incremental updates. Includes parallel file processing with progress reporting and cancellation support.</Description>
     <Authors>JusterZhu</Authors>
-    <Version>10.5.0</Version>
+    <Version>10.6.0</Version>
     <PackageProjectUrl>https://github.com/GeneralLibrary/GeneralUpdate</PackageProjectUrl>
     <Copyright>Copyright © 2020-2026 JusterZhu. All rights reserved.</Copyright>
     <LangVersion>default</LangVersion>
@@ -15,10 +15,14 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryType>public</RepositoryType>
     <PackageTags>upgrade,update,diff,patch,binary,delta,bsdiff,hdiff,brotli</PackageTags>
-    <PackageReleaseNotes>10.5.0: StreamingHdiffDiffer with Brotli compression, DiffPipeline with parallel processing, thread-safe BsdiffDiffer, and pluggable matcher architecture.</PackageReleaseNotes>
+    <PackageReleaseNotes>10.6.0: Patch integrity footers (base/target SHA256 with apply-time verification and full-file fallback), LZMA compression provider (0x03, vendored public-domain SDK), Brotli enabled via multi-targeting, GUBUNDLE1 bundle container, cancellation and async apply, literal-run merging, and backward compatibility for v10.5.0 patches. Patches written by 10.6.0 carry a header flag and must be applied by 10.6.0+; earlier releases reject them with "unsupported compression format" instead of mis-applying them, so ship a full package when updating older clients.</PackageReleaseNotes>
     <!-- NU5017: suppress "no dependencies nor content" for pure-library packages -->
     <NoPackageAnalysis>true</NoPackageAnalysis>
-    <TargetFrameworks>netstandard2.0;</TargetFrameworks>
+    <!-- Align with GeneralUpdate.Core target frameworks. netstandard2.0 keeps legacy consumers working
+         (no BCL Brotli there); net8.0+ enables the Brotli compression provider via #if NET6_0_OR_GREATER. -->
+    <TargetFrameworks>netstandard2.0;net8.0;net9.0;net10.0;net11.0;</TargetFrameworks>
+    <IsAotCompatible Condition="'$(TargetFramework)' != 'netstandard2.0'">true</IsAotCompatible>
+    <EnableTrimAnalyzer Condition="'$(TargetFramework)' != 'netstandard2.0'">true</EnableTrimAnalyzer>
   </PropertyGroup>
   <ItemGroup>
     <None Include="../../imgs/GeneralUpdate.ico">
