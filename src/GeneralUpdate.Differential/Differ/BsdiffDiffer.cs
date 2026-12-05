@@ -132,13 +132,14 @@ namespace GeneralUpdate.Differential.Differ
                     //   8    8   length of compressed ctrl block
                     //  16    8   length of compressed diff block
                     //  24    8   length of new file
-                    //  32    1   compression format version (0x00=BZip2, 0x01=Deflate, 0x02=Brotli)
+                    //  32    1   compression format with the footer flag set (0x80|format:
+                    //            0x00=BZip2, 0x01=Deflate, 0x02=Brotli, 0x03=LZMA)
                     byte[] header = new byte[BsdiffFormat.ExtendedHeaderSize];
                     BsdiffFormat.WriteInt64(BsdiffFormat.FileSignature, header, 0);
                     BsdiffFormat.WriteInt64(0, header, 8);
                     BsdiffFormat.WriteInt64(0, header, 16);
                     BsdiffFormat.WriteInt64(newBytes.Length, header, 24);
-                    header[32] = _compressionProvider.FormatVersion;
+                    header[32] = PatchFooter.EncodeHeaderByte(_compressionProvider.FormatVersion);
 
                     long startPosition = output.Position;
                     output.Write(header, 0, header.Length);
@@ -153,7 +154,7 @@ namespace GeneralUpdate.Differential.Differ
                     using (Stream dbScratch = CreateAccumulator(newBytes.Length))
                     using (Stream ebScratch = CreateAccumulator(newBytes.Length))
                     {
-                    using (var compressStream = _compressionProvider.CreateCompressStream(output))
+                    using (var compressStream = _compressionProvider.CreateCompressStream(output, cancellationToken))
                     {
                         // Compute the differences, writing ctrl as we go
                         int cancellationBudget = 0;
@@ -286,10 +287,10 @@ namespace GeneralUpdate.Differential.Differ
                     BsdiffFormat.WriteInt64(controlEndPosition - startPosition - BsdiffFormat.ExtendedHeaderSize, header, 8);
 
                     // Write compressed diff data
-                    using (var compressStream = _compressionProvider.CreateCompressStream(output))
+                    using (var compressStream = _compressionProvider.CreateCompressStream(output, cancellationToken))
                     {
                         dbScratch.Position = 0;
-                        dbScratch.CopyTo(compressStream);
+                        PatchIo.CopyWithCancellation(dbScratch, compressStream, cancellationToken);
                     }
 
                     // Compute size of compressed diff data
@@ -297,18 +298,21 @@ namespace GeneralUpdate.Differential.Differ
                     BsdiffFormat.WriteInt64(diffEndPosition - controlEndPosition, header, 16);
 
                     // Write compressed extra data
-                    using (var compressStream = _compressionProvider.CreateCompressStream(output))
+                    using (var compressStream = _compressionProvider.CreateCompressStream(output, cancellationToken))
                     {
                         ebScratch.Position = 0;
-                        ebScratch.CopyTo(compressStream);
+                        PatchIo.CopyWithCancellation(ebScratch, compressStream, cancellationToken);
                     }
 
-                    // Integrity trailer: base + target SHA256. Legacy readers never read past the
-                    // extra block, so the trailer keeps patches forward-compatible.
+                    // Integrity trailer: base + target SHA256. Announced by the header's footer flag,
+                    // so readers of this version require it and older releases reject the patch
+                    // instead of mis-applying it.
+                    cancellationToken.ThrowIfCancellationRequested();
                     PatchFooter.Create(baseHash, targetHash).Write(output);
                     }
 
                     // Seek to the beginning, write the header, then seek back to end
+                    cancellationToken.ThrowIfCancellationRequested();
                     long endPosition = output.Position;
                     output.Position = startPosition;
                     output.Write(header, 0, header.Length);
@@ -318,16 +322,22 @@ namespace GeneralUpdate.Differential.Differ
 
         /// <summary>
         /// Applies a BSDIFF patch to produce the new file.
-        /// Supports legacy (32-byte header) and extended (33-byte header) patches, with or without
-        /// an integrity footer. I/O is asynchronous; the cancellation token is observed between
-        /// chunks and on every exact read.
+        /// Supports patches written by this version (integrity footer, verified) and the footer-less
+        /// formats of earlier releases and of upstream BSDIFF (applied without verification, with
+        /// their historical seek timing). I/O is asynchronous; the cancellation token is observed
+        /// between chunks, on every exact read and while hashing.
         /// </summary>
-        /// <exception cref="PatchFormatException">Thrown when the patch is structurally corrupt or uses an unsupported compression format.</exception>
+        /// <exception cref="PatchFormatException">
+        /// Thrown when the patch is truncated, structurally corrupt, uses an unsupported compression
+        /// format, or cannot be decoded. The partially written output file is deleted.
+        /// </exception>
         /// <exception cref="PatchBaseMismatchException">Thrown when the local base file does not match the patch's recorded base hash.</exception>
         /// <exception cref="PatchVerificationException">Thrown when the produced file does not match the patch's recorded target hash (the output file is deleted).</exception>
+        /// <exception cref="OperationCanceledException">Thrown when the operation is cancelled (the partially written output file is deleted).</exception>
         public async Task Dirty(string oldfilePath, string newfilePath, string patchPath, CancellationToken cancellationToken = default)
         {
             ValidationParameters(oldfilePath, newfilePath, patchPath);
+            cancellationToken.ThrowIfCancellationRequested();
 
             PatchFormatInfo formatInfo;
             using (var probeStream = OpenPatchStream(patchPath))
@@ -339,11 +349,51 @@ namespace GeneralUpdate.Differential.Differ
             // byte of the output is written. A mismatch means the patch would silently
             // corrupt the target file.
             if (formatInfo.Footer != null)
-                VerifyBaseFile(oldfilePath, formatInfo.Footer);
+                await VerifyBaseFileAsync(oldfilePath, formatInfo.Footer, cancellationToken).ConfigureAwait(false);
 
             ICompressionProvider decompressionProvider =
                 PatchFormatDetector.ResolveProvider(formatInfo.CompressionFormat);
 
+            try
+            {
+                await WritePatchedFileAsync(oldfilePath, newfilePath, patchPath, formatInfo, decompressionProvider,
+                    cancellationToken).ConfigureAwait(false);
+
+                // Verify the produced file against the patch's recorded target hash. On mismatch
+                // the output is removed so no caller can mistake a corrupt file for a success.
+                if (formatInfo.Footer != null)
+                    await VerifyOutputFileAsync(newfilePath, formatInfo.Footer, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled: the output is incomplete or unverified by definition.
+                PatchIo.TryDeleteFile(newfilePath);
+                throw;
+            }
+            catch (Exception ex) when (PatchIo.IsPatchContentFailure(ex))
+            {
+                // Decoders report damage in their own exception types, none of which is a
+                // PatchException; without this translation a caller that recovers from patch
+                // failures (the full-file fallback) is never reached for a corrupt download.
+                PatchIo.TryDeleteFile(newfilePath);
+                throw new PatchFormatException(
+                    $"Corrupt patch '{patchPath}': it is truncated or its data cannot be decoded " +
+                    $"({ex.GetType().Name}: {ex.Message}).", ex);
+            }
+
+            // Atomic replacement (if needed) is handled by the caller
+            // (e.g. DefaultDirtyStrategy.ApplyPatch).
+        }
+
+        /// <summary>Decompresses the three patch blocks and writes the patched file to <paramref name="newfilePath"/>.</summary>
+        private static async Task WritePatchedFileAsync(
+            string oldfilePath,
+            string newfilePath,
+            string patchPath,
+            PatchFormatInfo formatInfo,
+            ICompressionProvider decompressionProvider,
+            CancellationToken cancellationToken)
+        {
             using (var input = new FileStream(oldfilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var output = new FileStream(newfilePath, FileMode.Create))
             {
@@ -366,9 +416,9 @@ namespace GeneralUpdate.Differential.Differ
                     compressedExtraStream.Seek(actualHeaderSize + controlLength + diffLength, SeekOrigin.Current);
 
                     // Decompress each part
-                    using (var controlStream = decompressionProvider.CreateDecompressStream(compressedControlStream))
-                    using (var diffStream = decompressionProvider.CreateDecompressStream(compressedDiffStream))
-                    using (var extraStream = decompressionProvider.CreateDecompressStream(compressedExtraStream))
+                    using (var controlStream = decompressionProvider.CreateDecompressStream(compressedControlStream, cancellationToken))
+                    using (var diffStream = decompressionProvider.CreateDecompressStream(compressedDiffStream, cancellationToken))
+                    using (var extraStream = decompressionProvider.CreateDecompressStream(compressedExtraStream, cancellationToken))
                     {
                         long[] control = new long[3];
                         byte[] buffer = new byte[8];
@@ -376,13 +426,13 @@ namespace GeneralUpdate.Differential.Differ
                         int oldPosition = 0;
                         int newPosition = 0;
 
-                        // The footer doubles as the seek-semantics discriminator. Footer-bearing
-                        // patches use upstream BSDIFF (ctrl[2] jumps to this tuple's diff base,
-                        // applied before the read); footer-less legacy patches were written by the
-                        // previous generator, which expressed ctrl[2] relative to the position
-                        // AFTER this tuple's diff read — so for those, ctrl[2] is applied at the
-                        // end of the tuple, exactly like the original implementation.
-                        bool seekBeforeRead = formatInfo.Footer != null;
+                        // The seek convention is fixed by the header, never guessed. Patches of
+                        // this version apply ctrl[2] before this tuple's diff read: it jumps from
+                        // the previous tuple's diff end to this tuple's diff base. Footer-less
+                        // patches come from generators that expressed ctrl[2] relative to the
+                        // position AFTER this tuple's diff read, so for those it is applied at the
+                        // end of the tuple, exactly like every earlier reader did.
+                        bool seekBeforeRead = formatInfo.SeekBeforeRead;
 
                         while (newPosition < newSize)
                         {
@@ -406,8 +456,7 @@ namespace GeneralUpdate.Differential.Differ
 
                             if (seekBeforeRead)
                             {
-                                // Upstream BSDIFF semantics: ctrl[2] is applied BEFORE the diff read —
-                                // it jumps from the previous tuple's diff end to this tuple's diff base.
+                                // ctrl[2] jumps from the previous tuple's diff end to this tuple's diff base.
                                 var seekAhead = oldPosition + control[2];
                                 if (seekAhead > int.MaxValue || seekAhead < 0)
                                     throw new PatchFormatException(
@@ -465,7 +514,7 @@ namespace GeneralUpdate.Differential.Differ
 
                             if (!seekBeforeRead)
                             {
-                                // Legacy semantics: ctrl[2] jumps relative to this tuple's diff end.
+                                // Historical convention: ctrl[2] jumps relative to this tuple's diff end.
                                 var seekAfter = oldPosition + control[2];
                                 if (seekAfter > int.MaxValue || seekAfter < 0)
                                     throw new PatchFormatException(
@@ -476,23 +525,15 @@ namespace GeneralUpdate.Differential.Differ
                     }
                 }
             }
-
-            // Verify the produced file against the patch's recorded target hash. On mismatch
-            // the output is removed so no caller can mistake a corrupt file for a success.
-            if (formatInfo.Footer != null)
-                VerifyOutputFile(newfilePath, formatInfo.Footer);
-
-            // Atomic replacement (if needed) is handled by the caller
-            // (e.g. DefaultDirtyStrategy.ApplyPatch).
         }
 
         #endregion Public Methods
 
         #region Private Methods
 
-        private static void VerifyBaseFile(string oldfilePath, PatchFooter footer)
+        private static async Task VerifyBaseFileAsync(string oldfilePath, PatchFooter footer, CancellationToken cancellationToken)
         {
-            byte[] actualHash = HashUtility.ComputeFileSha256(oldfilePath);
+            byte[] actualHash = await HashUtility.ComputeFileSha256Async(oldfilePath, cancellationToken).ConfigureAwait(false);
             if (!BytesEqual(footer.BaseHash, actualHash))
                 throw new PatchBaseMismatchException(
                     $"Patch base mismatch: '{oldfilePath}' does not match the base file this patch was generated against. " +
@@ -501,13 +542,13 @@ namespace GeneralUpdate.Differential.Differ
                     HashUtility.ToHex(actualHash));
         }
 
-        private static void VerifyOutputFile(string newfilePath, PatchFooter footer)
+        private static async Task VerifyOutputFileAsync(string newfilePath, PatchFooter footer, CancellationToken cancellationToken)
         {
-            byte[] actualHash = HashUtility.ComputeFileSha256(newfilePath);
+            byte[] actualHash = await HashUtility.ComputeFileSha256Async(newfilePath, cancellationToken).ConfigureAwait(false);
             if (!BytesEqual(footer.TargetHash, actualHash))
             {
                 // Remove the corrupt output so no caller can mistake it for a success.
-                try { File.Delete(newfilePath); } catch { /* best-effort cleanup */ }
+                PatchIo.TryDeleteFile(newfilePath);
                 throw new PatchVerificationException(
                     $"Patch verification failed: '{newfilePath}' produced by the patch does not match the recorded target hash. " +
                     "The produced file has been deleted; the original file is untouched.",

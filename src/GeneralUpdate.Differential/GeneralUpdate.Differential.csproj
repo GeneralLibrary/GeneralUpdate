@@ -15,7 +15,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryType>public</RepositoryType>
     <PackageTags>upgrade,update,diff,patch,binary,delta,bsdiff,hdiff,brotli</PackageTags>
-    <PackageReleaseNotes>10.6.0: Patch integrity footers (base/target SHA256 with apply-time verification and full-file fallback), LZMA compression provider (0x03, vendored public-domain SDK), Brotli enabled via multi-targeting, GUBUNDLE1 bundle container, cancellation and async apply, literal-run merging, and backward compatibility for v10.5.0 patches. Patch files must be generated and applied with matching library versions (10.6.0+).</PackageReleaseNotes>
+    <PackageReleaseNotes>10.6.0: Patch integrity footers (base/target SHA256 with apply-time verification and full-file fallback), LZMA compression provider (0x03, vendored public-domain SDK), Brotli enabled via multi-targeting, GUBUNDLE1 bundle container, cancellation and async apply, literal-run merging, and backward compatibility for v10.5.0 patches. Patches written by 10.6.0 carry a header flag and must be applied by 10.6.0+; earlier releases reject them with "unsupported compression format" instead of mis-applying them, so ship a full package when updating older clients.</PackageReleaseNotes>
     <!-- NU5017: suppress "no dependencies nor content" for pure-library packages -->
     <NoPackageAnalysis>true</NoPackageAnalysis>
     <!-- Align with GeneralUpdate.Core target frameworks. netstandard2.0 keeps legacy consumers working

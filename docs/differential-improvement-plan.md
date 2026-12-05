@@ -303,7 +303,7 @@ Footer:   整包（Header+EntryTable+Data）SHA256，供下载完整性校验
 ## 5. 兼容性与发布策略
 
 - **版本序列**：`10.6.0`（M1：Brotli 修复 + Footer + 异常契约）→ `10.7.0`（M2：LZMA 0x03）→ `10.8.0`（M3：异步/流式/字面量合并）→ `11.0.0`（M4：bundle，容器格式属对外格式承诺，主版本号宣示）→ M5 随小版本
-- **格式门控**：0x03 需 ≥10.7.0 客户端；bundle 需 ≥11.0.0；Footer 对所有可读 33 字节扩展头的客户端透明
+- **格式门控**：0x03 需 ≥10.7.0 客户端；bundle 需 ≥11.0.0；新补丁的头部格式字节带 footer 标志位（`0x80|format`），<10.6.0 客户端只识别 `0x00`–`0x02`，遇到新补丁会以“不支持的压缩格式”**明确拒绝**，不会错位应用
 - **默认值不变**：默认提供者仍 BZip2；bundle/相似度差分均 opt-in；存量补丁、存量 manifest 全程可用
 - **发布清单**：csproj Version/ReleaseNotes；README FormatVersion-TFM 矩阵（含 ns2.0 无 Brotli 的门控说明）；vendor 目录许可证归属表；CI 五目标（ns2.0/net8/net9/net10/net11）构建矩阵作为发布前置检查
 
@@ -352,7 +352,7 @@ M6（按需）CDC / >2GB / libsais 评估
 
 ### 发布契约（生产部署必须遵守）
 
-1. **版本配套**：patch 的 seek 语义与 Footer 自 10.6.0 起变更——**服务端打包与客户端库必须同版本上线**。旧客户端（<10.6.0）应用新补丁会错位且无法检测；新客户端应用旧补丁走 legacy 时序（兼容，但建议重新生成）。
+1. **版本配套**：patch 的 seek 语义与 Footer 自 10.6.0 起变更——**服务端打包与客户端库必须同版本上线**。旧客户端（<10.6.0）因头部标志位（`0x80`）无法识别新补丁，会明确报错而不是错位应用，升级期间应对旧版本客户端下发全量包；新客户端应用旧补丁走 legacy 时序（兼容，但建议重新生成）。头部声明了 footer 而尾部缺失或损坏的补丁按 `PatchFormatException` 处理（可触发全量回退），不会降级为 legacy 语义。
 2. **格式门控**：0x02(Brotli) 需 net8+ 客户端资产；0x03(LZMA) 需 ≥10.6.0 客户端；bundle 需 ≥10.6.0 两端。按客户端版本清单门控是否下发差分，否则下发全量。
 3. **默认值**：库默认 BZip2、loose 布局、无 fallback、无 MinSavings——全部新能力 opt-in。
 4. **待补验证**：AOT 动态发布冒烟（本机缺 C++ 工具链，命令：`dotnet publish tests/AotSmoke -c Release -r win-x64`）；DifferentialTest 已多目标 net8.0+net10.0 双运行时。

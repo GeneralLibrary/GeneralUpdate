@@ -45,20 +45,22 @@ namespace DifferentialTest.Pipeline
         /// <summary>
         /// Creates: appDir\app.bin (old content), patchDir\app.bin.patch (patch from a DIFFERENT
         /// base — guaranteeing a base-mismatch on apply), fullDir\app.bin (the true new content).
-        /// Returns all paths.
+        /// Returns all paths. <paramref name="root"/> overrides the directory the fixture is built in.
         /// </summary>
-        private (string AppFile, string PatchFile, string FullFile) CreateMismatchedFixture(byte[] oldContent, byte[] driftedBaseContent, byte[] newContent)
+        private (string AppFile, string PatchFile, string FullFile) CreateMismatchedFixture(
+            byte[] oldContent, byte[] driftedBaseContent, byte[] newContent, string? root = null)
         {
-            string appDir = Path.Combine(_testDir, "app");
-            string patchDir = Path.Combine(_testDir, "patch");
-            string fullDir = Path.Combine(_testDir, "full");
+            string rootDir = root ?? _testDir;
+            string appDir = Path.Combine(rootDir, "app");
+            string patchDir = Path.Combine(rootDir, "patch");
+            string fullDir = Path.Combine(rootDir, "full");
             Directory.CreateDirectory(appDir);
             Directory.CreateDirectory(patchDir);
             Directory.CreateDirectory(fullDir);
 
             string appFile = Path.Combine(appDir, "app.bin");
-            string baseFile = Path.Combine(_testDir, "drifted_base.bin");
-            string newFile = Path.Combine(_testDir, "new.bin");
+            string baseFile = Path.Combine(rootDir, "drifted_base.bin");
+            string newFile = Path.Combine(rootDir, "new.bin");
             string patchFile = Path.Combine(patchDir, "app.bin.patch");
             string fullFile = Path.Combine(fullDir, "app.bin");
 
@@ -81,6 +83,92 @@ namespace DifferentialTest.Pipeline
         }
 
         #endregion Helpers
+
+        [Fact]
+        public async Task DirtyAsync_TruncatedPatch_WithFallback_RestoresFromFullFile()
+        {
+            // A download cut short is the most likely corrupt patch in practice. Its decoder failure
+            // must reach the fallback as a PatchException, not escape as a raw stream exception.
+            var oldContent = Content(32 * 1024, 0x10);
+            var newContent = Content(48 * 1024, 0x40);
+            var (appFile, patchFile, fullFile) = CreateMismatchedFixture(oldContent, oldContent, newContent);
+            byte[] patch = File.ReadAllBytes(patchFile);
+            File.WriteAllBytes(patchFile, patch.Take(patch.Length / 2).ToArray());
+
+            int fallbackCalls = 0;
+            var recorder = new ProgressRecorder();
+            var pipeline = new DiffPipelineBuilder()
+                .WithFullFileFallback((_, _) =>
+                {
+                    Interlocked.Increment(ref fallbackCalls);
+                    return Task.FromResult(fullFile);
+                })
+                .Build();
+
+            await pipeline.DirtyAsync(Path.GetDirectoryName(appFile)!, Path.GetDirectoryName(patchFile)!, recorder);
+
+            Assert.Equal(1, fallbackCalls);
+            Assert.False(recorder.HasError);
+            Assert.Equal(newContent, File.ReadAllBytes(appFile));
+        }
+
+        [Fact]
+        public async Task DirtyAsync_TruncatedPatch_WithoutFallback_ReportsErrorAndKeepsOriginal()
+        {
+            var oldContent = Content(32 * 1024, 0x10);
+            var newContent = Content(48 * 1024, 0x40);
+            var (appFile, patchFile, _) = CreateMismatchedFixture(oldContent, oldContent, newContent);
+            byte[] patch = File.ReadAllBytes(patchFile);
+            File.WriteAllBytes(patchFile, patch.Take(patch.Length / 3).ToArray());
+
+            var recorder = new ProgressRecorder();
+            await new DiffPipelineBuilder().Build().DirtyAsync(
+                Path.GetDirectoryName(appFile)!, Path.GetDirectoryName(patchFile)!, recorder);
+
+            Assert.True(recorder.HasError);
+            Assert.Equal(oldContent, File.ReadAllBytes(appFile));
+        }
+
+        [Fact]
+        public async Task DirtyAsync_Fallback_ReceivesRelativePath_WhenInstallPathIsRelative()
+        {
+            // The relative path handed to the callback is built from a possibly relative install
+            // directory ("./app") on every target framework, netstandard2.0 included. The fixture
+            // lives under the current directory: a relative path can only be formed between two
+            // locations on the same volume, and CI runners keep the workspace and the temp
+            // directory on different drives.
+            string root = Path.Combine(Environment.CurrentDirectory, $"FallbackRelative_{Guid.NewGuid():N}");
+            try
+            {
+                var oldContent = Content(8192, 0x10);
+                var driftedBase = (byte[])oldContent.Clone();
+                driftedBase[64] ^= 0xFF;
+                var newContent = Content(8208, 0x40);
+                // The patch was generated against a drifted base, so applying it hits the base-mismatch fallback.
+                var (appFile, patchFile, fullFile) = CreateMismatchedFixture(oldContent, driftedBase, newContent, root);
+                string appDir = Path.GetRelativePath(Environment.CurrentDirectory, Path.GetDirectoryName(appFile)!);
+                string patchDir = Path.GetRelativePath(Environment.CurrentDirectory, Path.GetDirectoryName(patchFile)!);
+                Assert.All(new[] { appDir, patchDir }, p => Assert.False(Path.IsPathRooted(p)));
+
+                string? reportedRelativePath = null;
+                var pipeline = new DiffPipelineBuilder()
+                    .WithFullFileFallback((relativePath, _) =>
+                    {
+                        reportedRelativePath = relativePath;
+                        return Task.FromResult(fullFile);
+                    })
+                    .Build();
+
+                await pipeline.DirtyAsync(appDir, patchDir);
+
+                Assert.Equal("app.bin", reportedRelativePath);
+                Assert.Equal(newContent, File.ReadAllBytes(appFile));
+            }
+            finally
+            {
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { /* ignore */ }
+            }
+        }
 
         [Fact]
         public async Task DirtyAsync_BaseMismatch_WithFallback_RestoresFromFullFile()

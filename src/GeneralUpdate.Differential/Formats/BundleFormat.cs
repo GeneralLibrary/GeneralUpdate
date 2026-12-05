@@ -21,6 +21,16 @@ namespace GeneralUpdate.Differential.Formats
         /// <summary>Entry flag: the payload is a verbatim file copy (unknown/new file), not a patch.</summary>
         internal const byte EntryFlagRaw = 0x01;
 
+        /// <summary>Every flag bit this reader knows how to interpret.</summary>
+        internal const byte KnownEntryFlags = EntryFlagRaw;
+
+        /// <summary>
+        /// Upper bound on the entry count read from a header. A package that claims more entries
+        /// than this is corrupt by construction; the bound keeps a damaged count from driving a
+        /// long loop over a table that cannot exist.
+        /// </summary>
+        internal const int MaxEntryCount = 1_000_000;
+
         /// <summary>Maximum encoded relative-path length in bytes (matches MAX_PATH).</summary>
         internal const int MaxPathBytes = 260;
 
@@ -33,6 +43,9 @@ namespace GeneralUpdate.Differential.Formats
 
         /// <summary>Entry table record length for a given relative path (u16 prefix + path + fixed metadata).</summary>
         internal static int EntryLength(int pathByteCount) => 2 + pathByteCount + 8 + 8 + 32 + 32 + 1;
+
+        /// <summary>Smallest possible entry table record: a one-byte path plus the fixed metadata.</summary>
+        internal static int MinEntryRecordSize => EntryLength(1);
 
         /// <summary>Serialises the 16-byte header. Entry count is written lazily by the writer once known.</summary>
         internal static void WriteHeader(Stream output, ushort flags, int entryCount)
@@ -61,10 +74,83 @@ namespace GeneralUpdate.Differential.Formats
             output.WriteByte(flags);
         }
 
-        /// <summary>Reads the 16-byte header, validating magic and version. Returns (flags, entryCount).</summary>
+        /// <summary>
+        /// Validates that <paramref name="relativePath"/> is a plain application-relative path that
+        /// is safe to join to any directory on every supported OS.
+        /// </summary>
+        /// <returns>A human-readable reason when the path must be rejected, otherwise <c>null</c>.</returns>
+        /// <remarks>
+        /// Rejected: empty paths, more than <see cref="MaxPathBytes"/> UTF-8 bytes, backslashes,
+        /// rooted paths, ':' (drive letters and NTFS alternate data streams), control characters,
+        /// empty / '.' / '..' segments, and segments ending with a dot or a space (which Windows
+        /// silently strips, so the file would not materialise under its own name).
+        /// </remarks>
+        internal static string? GetRelativePathError(string relativePath)
+        {
+            if (string.IsNullOrEmpty(relativePath))
+                return "the path is empty.";
+            if (relativePath.IndexOf('\\') >= 0)
+                return "backslashes are not allowed; use '/' as the separator.";
+            if (Encoding.UTF8.GetByteCount(relativePath) > MaxPathBytes)
+                return "the path exceeds " + MaxPathBytes + " UTF-8 bytes.";
+            if (relativePath[0] == '/')
+                return "the path is rooted.";
+            if (relativePath.IndexOf(':') >= 0)
+                return "the path contains ':' (drive letters and alternate data streams are not allowed).";
+            foreach (char c in relativePath)
+            {
+                if (c < 0x20 || c == 0x7F)
+                    return "the path contains a control character.";
+            }
+
+            foreach (string segment in relativePath.Split('/'))
+            {
+                if (segment.Length == 0)
+                    return "the path contains an empty segment ('//' or a trailing '/').";
+                if (segment == "." || segment == "..")
+                    return "the path contains a '.' or '..' segment.";
+                if (segment[segment.Length - 1] == '.' || segment[segment.Length - 1] == ' ')
+                    return "a segment ends with a dot or a space, which Windows silently strips.";
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Validates one entry-table record: a safe relative path, non-negative values and no flag
+        /// this reader cannot interpret (an unknown flag changes what the payload means, so
+        /// guessing is not an option).
+        /// </summary>
+        /// <exception cref="PatchFormatException">Thrown when the record must not be exposed to callers.</exception>
+        internal static void ValidateEntry(string relativePath, long offset, long length, byte flags)
+        {
+            string? pathError = GetRelativePathError(relativePath);
+            if (pathError != null)
+                throw new PatchFormatException($"Corrupt bundle: unsafe entry path '{relativePath}': {pathError}");
+
+            if (offset < 0 || length < 0)
+                throw new PatchFormatException(
+                    $"Corrupt bundle: entry '{relativePath}' has a negative offset or length ({offset}, {length}).");
+
+            if ((flags & ~KnownEntryFlags) != 0)
+                throw new PatchFormatException(
+                    $"Corrupt bundle: entry '{relativePath}' uses unknown flags 0x{flags:X2}; " +
+                    $"this reader understands 0x{KnownEntryFlags:X2} only.");
+        }
+
+        /// <summary>Reads the 16-byte header, validating magic, version and entry count. Returns (flags, entryCount).</summary>
         internal static (ushort Flags, int EntryCount) ReadHeader(Stream stream)
         {
-            byte[] header = BsdiffFormat.ReadExactly(stream, HeaderSize);
+            byte[] header;
+            try
+            {
+                header = BsdiffFormat.ReadExactly(stream, HeaderSize);
+            }
+            catch (EndOfStreamException ex)
+            {
+                throw new PatchFormatException("Corrupt bundle: the header is truncated.", ex);
+            }
+
             for (int i = 0; i < Magic.Length; i++)
             {
                 if (header[i] != Magic[i])
@@ -77,7 +163,10 @@ namespace GeneralUpdate.Differential.Formats
                     $"Corrupt bundle: unsupported container version {versionField >> 8}.");
             ushort flags = ReadUInt16(header, 10);
             uint entryCount = ReadUInt32(header, 12);
-            return (flags, unchecked((int)entryCount));
+            if (entryCount > MaxEntryCount)
+                throw new PatchFormatException(
+                    $"Corrupt bundle: the entry count {entryCount} exceeds the supported maximum ({MaxEntryCount}).");
+            return (flags, (int)entryCount);
         }
 
         /// <summary>Reads one entry-table record at the current position.</summary>

@@ -277,15 +277,18 @@ namespace DifferentialTest.Differ
         #region Legacy compatibility
 
         [Fact]
-        public async Task Dirty_FooterlessExtendedHeader_PatchesWithoutVerification()
+        public async Task Dirty_FlaggedHeaderWithoutFooter_IsRejectedAsCorrupt()
         {
+            // Cutting the trailer off a patch of this version must not turn it into a legacy patch:
+            // the header still announces the footer, and its tuples use this version's seek
+            // convention. Applying them as legacy would silently produce a wrong file.
             var (oldBytes, newBytes) = CreateFilePair(8192);
             var patch = TruncateFooter(await GeneratePatchAsync(new BsdiffDiffer(), oldBytes, newBytes));
             Assert.False(EndsWithFooterMagic(patch));
 
             var (applied, output) = await ApplyAsync(new BsdiffDiffer(), oldBytes, newBytes, patch);
-            Assert.True(applied);
-            Assert.Equal(newBytes, output);
+            Assert.False(applied);
+            Assert.Null(output);
         }
 
         [Fact]
@@ -293,7 +296,9 @@ namespace DifferentialTest.Differ
         {
             var (oldBytes, newBytes) = CreateFilePair(8192);
             // Strip footer AND the format byte: a genuine pre-extension BSDIFF 32-byte header patch.
+            // (This file pair needs no seeks, so both seek conventions apply it identically.)
             var patch = ToLegacyHeader(TruncateFooter(await GeneratePatchAsync(new BsdiffDiffer(), oldBytes, newBytes)));
+            Assert.Equal((byte)'B', patch[32]); // the BZip2 stream starts right after the header
 
             var (applied, output) = await ApplyAsync(new BsdiffDiffer(), oldBytes, newBytes, patch);
             Assert.True(applied);
@@ -308,9 +313,11 @@ namespace DifferentialTest.Differ
             var driftedBase = (byte[])oldBytes.Clone();
             driftedBase[7] ^= 0xFF;
 
+            // A footer-less patch as a pre-10.6.0 writer produced it: bare format byte, no trailer.
             var patch = TruncateFooter(await GeneratePatchAsync(new BsdiffDiffer(), oldBytes, newBytes));
-            var (applied, _) = await ApplyAsync(new BsdiffDiffer(), driftedBase, newBytes, patch);
+            patch[32] &= 0x7F;
 
+            var (applied, _) = await ApplyAsync(new BsdiffDiffer(), driftedBase, newBytes, patch);
             Assert.True(applied);
         }
 

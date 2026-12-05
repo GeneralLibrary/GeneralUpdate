@@ -10,10 +10,13 @@ namespace GeneralUpdate.Differential.Formats
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The trailer sits <em>after</em> the BSDIFF extra block. Legacy readers stop consuming the
-    /// patch once the new file is complete and never touch trailing bytes, so patches carrying a
-    /// footer remain applicable by older clients (without verification). New readers use the magic
-    /// as an unambiguous format anchor and verify both hashes around patch application.
+    /// The trailer sits <em>after</em> the BSDIFF extra block. It is announced by
+    /// <see cref="HeaderFlag"/> in the header's compression-format byte (offset 32): a reader of
+    /// this version requires a valid footer whenever that flag is set, so a damaged trailer turns
+    /// into a <c>PatchFormatException</c> instead of silently downgrading the patch to the legacy
+    /// seek convention without verification. Releases before 10.6.0 accept format bytes 0x00-0x02
+    /// only and reject flagged patches with "unsupported compression format" rather than
+    /// mis-applying them.
     /// </para>
     /// <para>
     /// Layout (72 bytes):
@@ -28,6 +31,20 @@ namespace GeneralUpdate.Differential.Formats
     {
         /// <summary>Total footer size in bytes.</summary>
         internal const int Size = 72;
+
+        /// <summary>
+        /// Bit 7 of the header's compression-format byte. Set by every encoder of this version on
+        /// top of the bare provider id (0x00 BZip2, 0x01 Deflate, 0x02 Brotli, 0x03 LZMA), i.e.
+        /// 0x80-0x83. It marks both the presence of this trailer and the seek convention of the
+        /// control tuples that goes with it.
+        /// </summary>
+        internal const byte HeaderFlag = 0x80;
+
+        /// <summary>Mask isolating the bare provider id in a header format byte.</summary>
+        internal const byte CompressionFormatMask = 0x7F;
+
+        /// <summary>Builds the header format byte for a patch written with <paramref name="compressionFormat"/>.</summary>
+        internal static byte EncodeHeaderByte(byte compressionFormat) => (byte)(HeaderFlag | compressionFormat);
 
         private const int MagicLength = 8;
         private const byte FormatVersionByte = 0x01;

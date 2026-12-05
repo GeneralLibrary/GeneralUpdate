@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace GeneralUpdate.Differential.Formats
 {
@@ -38,6 +40,28 @@ namespace GeneralUpdate.Differential.Formats
             using var sha256 = SHA256.Create();
             return sha256.ComputeHash(stream);
 #endif
+        }
+
+        /// <summary>
+        /// Computes the SHA256 hash of a file asynchronously, in 1 MB chunks, checking
+        /// <paramref name="cancellationToken"/> around every read so that cancelling a patch
+        /// application does not wait for a multi-gigabyte file to be hashed first.
+        /// </summary>
+        /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is cancelled.</exception>
+        internal static async Task<byte[]> ComputeFileSha256Async(string path, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                FileCopyBufferSize, useAsync: true);
+            using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[FileCopyBufferSize];
+            int read;
+            while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)) > 0)
+            {
+                sha256.AppendData(buffer, 0, read);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return sha256.GetHashAndReset();
         }
 
         /// <summary>Formats a hash as lowercase hexadecimal (for exception messages and logs).</summary>

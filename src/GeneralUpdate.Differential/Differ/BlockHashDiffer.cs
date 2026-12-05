@@ -167,7 +167,7 @@ namespace GeneralUpdate.Differential.Differ
                 BsdiffFormat.WriteInt64(0, header, 8);   // ctrl length (filled later)
                 BsdiffFormat.WriteInt64(0, header, 16);  // diff length (filled later)
                 BsdiffFormat.WriteInt64(newBytes.Length, header, 24);
-                header[32] = _compressionProvider.FormatVersion;
+                header[32] = PatchFooter.EncodeHeaderByte(_compressionProvider.FormatVersion);
 
                 long headerStart = output.Position;
                 output.Write(header, 0, header.Length);
@@ -181,7 +181,7 @@ namespace GeneralUpdate.Differential.Differ
                 using (var extraMemory = new MemoryStream())
                 {
                     long ctrlLength;
-                    using (var ctrlCompress = _compressionProvider.CreateCompressStream(output))
+                    using (var ctrlCompress = _compressionProvider.CreateCompressStream(output, ct))
                     {
                         ctrlLength = ComputeDiff(oldBytes, newBytes, blockIndex, ctrlCompress, diffMemory, extraMemory, ct);
                     }
@@ -189,27 +189,33 @@ namespace GeneralUpdate.Differential.Differ
                     long ctrlEndPos = output.Position;
                     BsdiffFormat.WriteInt64(ctrlEndPos - headerStart - BsdiffFormat.ExtendedHeaderSize, header, 8);
 
-                    // Write compressed diff data
-                    using (var diffCompress = _compressionProvider.CreateCompressStream(output))
+                    // Write compressed diff data. The copies observe the token: a cancelled Clean
+                    // must not finish compressing (and then publish) the patch anyway.
+                    using (var diffCompress = _compressionProvider.CreateCompressStream(output, ct))
                     {
                         diffMemory.Position = 0;
-                        diffMemory.CopyTo(diffCompress);
+                        PatchIo.CopyWithCancellation(diffMemory, diffCompress, ct);
                     }
 
                     long diffEndPos = output.Position;
                     BsdiffFormat.WriteInt64(diffEndPos - ctrlEndPos, header, 16);
 
                     // Write compressed extra data
-                    using (var extraCompress = _compressionProvider.CreateCompressStream(output))
+                    using (var extraCompress = _compressionProvider.CreateCompressStream(output, ct))
                     {
                         extraMemory.Position = 0;
-                        extraMemory.CopyTo(extraCompress);
+                        PatchIo.CopyWithCancellation(extraMemory, extraCompress, ct);
                     }
 
-                    // Integrity trailer: base + target SHA256, after the extra block.
+                    // Integrity trailer: base + target SHA256, after the extra block. Announced by
+                    // the header's footer flag, so readers of this version require it and older
+                    // releases reject the patch instead of mis-applying it.
+                    ct.ThrowIfCancellationRequested();
                     PatchFooter.Create(baseHash, targetHash).Write(output);
 
-                    // Seek back and write the final header
+                    // Seek back and write the final header. This is the last checkpoint before the
+                    // patch counts as complete.
+                    ct.ThrowIfCancellationRequested();
                     long endPos = output.Position;
                     output.Position = headerStart;
                     output.Write(header, 0, header.Length);

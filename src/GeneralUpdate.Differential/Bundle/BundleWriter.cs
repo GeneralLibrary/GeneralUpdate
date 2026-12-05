@@ -64,7 +64,10 @@ namespace GeneralUpdate.Differential
         /// Stages a patch payload for the given application-relative path.
         /// The payload stream is consumed fully (forward-only inputs are fine).
         /// </summary>
-        /// <param name="relativePath">Application-relative path with forward slashes (1..260 UTF-8 bytes).</param>
+        /// <param name="relativePath">
+        /// Application-relative path with forward slashes (1..260 UTF-8 bytes). Must be a plain
+        /// relative path: not rooted, no '.'/'..' segments, no ':' — the same rule the reader enforces.
+        /// </param>
         /// <param name="payload">Patch bytes (or raw file bytes when <paramref name="isRaw"/>).</param>
         /// <param name="targetSha256">
         /// Expected SHA256 of the file after the payload is applied (lowercase hex, 64 chars);
@@ -80,8 +83,12 @@ namespace GeneralUpdate.Differential
                 throw new ArgumentNullException(nameof(relativePath));
             if (payload == null)
                 throw new ArgumentNullException(nameof(payload));
-            if (relativePath.IndexOf('\\') >= 0)
-                throw new ArgumentException("Bundle relative paths use forward slashes: '" + relativePath + "'.", nameof(relativePath));
+            // Fail on the producer side already: the reader rejects such paths, so a bundle carrying
+            // one could never be applied.
+            string? pathError = BundleFormat.GetRelativePathError(relativePath);
+            if (pathError != null)
+                throw new ArgumentException(
+                    $"Invalid bundle relative path '{relativePath}': {pathError}", nameof(relativePath));
             if (!isRaw && !IsValidSha256Hex(targetSha256))
                 throw new ArgumentException("A patch entry requires the 64-hex-char target SHA256.", nameof(targetSha256));
             var targetHashHex = targetSha256; // non-null when isRaw is false (validated above)
