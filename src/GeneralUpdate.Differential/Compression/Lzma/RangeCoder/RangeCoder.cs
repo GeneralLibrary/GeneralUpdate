@@ -22,7 +22,10 @@ namespace GeneralUpdate.Differential.Compression.RangeCoder
 		uint _cacheSize;
 		byte _cache;
 
-		long StartPosition;
+		// GeneralUpdate modification: bytes emitted since Init(). The stock SDK derived this from
+		// Stream.Position, which throws NotSupportedException on forward-only outputs (network and
+		// compression streams); counting here needs no seekable output.
+		long _bytesWritten;
 
 		public void SetStream(System.IO.Stream stream)
 		{
@@ -36,7 +39,7 @@ namespace GeneralUpdate.Differential.Compression.RangeCoder
 
 		public void Init()
 		{
-			StartPosition = Stream.Position;
+			_bytesWritten = 0;
 
 			Low = 0;
 			Range = 0xFFFFFFFF;
@@ -79,6 +82,7 @@ namespace GeneralUpdate.Differential.Compression.RangeCoder
 				do
 				{
 					Stream.WriteByte((byte)(temp + (Low >> 32)));
+					_bytesWritten++;
 					temp = 0xFF;
 				}
 				while (--_cacheSize != 0);
@@ -122,8 +126,8 @@ namespace GeneralUpdate.Differential.Compression.RangeCoder
 
 		public long GetProcessedSizeAdd()
 		{
-			return _cacheSize +
-				Stream.Position - StartPosition + 4;
+			return _bytesWritten +
+					_cacheSize + 4;
 			// (long)Stream.GetProcessedSize();
 		}
 	}

@@ -8,8 +8,9 @@ namespace GeneralUpdate.Differential
     /// </summary>
     public readonly struct BundleEntry
     {
-        internal BundleEntry(string relativePath, long offset, long length, byte[] patchHash, byte[] targetHash, bool isRaw)
+        internal BundleEntry(BundleReader reader, string relativePath, long offset, long length, byte[] patchHash, byte[] targetHash, bool isRaw)
         {
+            Reader = reader;
             RelativePath = relativePath;
             Offset = offset;
             Length = length;
@@ -17,6 +18,9 @@ namespace GeneralUpdate.Differential
             TargetSha256Hex = ToHex(targetHash);
             IsRaw = isRaw;
         }
+
+        /// <summary>The reader that produced this entry; <see cref="BundleReader.OpenEntryStream"/> only accepts its own.</summary>
+        internal BundleReader? Reader { get; }
 
         /// <summary>Application-relative path (forward slashes) of the file this entry updates.</summary>
         public string RelativePath { get; }

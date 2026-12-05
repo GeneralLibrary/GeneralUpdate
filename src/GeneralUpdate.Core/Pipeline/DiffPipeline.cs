@@ -213,6 +213,13 @@ public class DiffPipeline
         var reporter = progress ?? _progress;
         ValidateDirectories(sourcePath, targetPath, patchPath);
 
+        // Relative directories are accepted, but everything downstream (the directory comparison in
+        // the storage layer, the relative path handed to the fallback, bundle packing) needs
+        // canonical paths: the storage layer resolves paths through URIs, which reject relative roots.
+        sourcePath = Path.GetFullPath(sourcePath);
+        targetPath = Path.GetFullPath(targetPath);
+        patchPath = Path.GetFullPath(patchPath);
+
         var comparisonResult = _cleanMatcher.Compare(sourcePath, targetPath);
         var differentFiles = comparisonResult.DifferentNodes.ToList();
         var leftNodes = comparisonResult.LeftNodes.ToList();
@@ -248,8 +255,12 @@ public class DiffPipeline
                         await _binaryDiffer.CleanAsync(oldFile.FullName, file.FullName, tempPatchPath, cancellationToken);
 
                         // Ship the new-version file verbatim when the patch barely saves anything.
+                        // Never for blacklisted formats (.pdb, .json, ...): Dirty does not copy those
+                        // into the application directory, so the patch is their only delivery path
+                        // and discarding it would silently leave the file at its old version.
                         var ratio = _options.MinSavingsRatio;
-                        if (ratio > 0)
+                        var extension = Path.GetExtension(file.FullName);
+                        if (ratio > 0 && !BlackDefaults.DefaultFormats.Contains(extension))
                         {
                             var patchLength = new FileInfo(tempPatchPath).Length;
                             var originalLength = new FileInfo(file.FullName).Length;
@@ -350,6 +361,10 @@ public class DiffPipeline
     {
         var reporter = progress ?? _progress;
         if (!Directory.Exists(appPath) || !Directory.Exists(patchPath)) return;
+
+        // Canonical paths, see CleanAsync: the storage layer cannot deal with relative roots.
+        appPath = Path.GetFullPath(appPath);
+        patchPath = Path.GetFullPath(patchPath);
 
         await MaterializeBundleIfNeeded(patchPath, cancellationToken);
 
@@ -522,14 +537,17 @@ public class DiffPipeline
         if (files.Count == 0)
             return;
 
-        var hashAlgorithm = new Sha256HashAlgorithm();
-        using var writer = new BundleWriter();
-        var packed = new List<string>();
-        foreach (var file in files)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var relativePath = GetAppRelativePath(patchPath, file.FullName);
-            if (file.Extension.Equals(PatchExtension, StringComparison.OrdinalIgnoreCase))
+            var hashAlgorithm = new Sha256HashAlgorithm();
+            using var writer = new BundleWriter();
+            var packed = new List<string>();
+            foreach (var file in files)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var relativePath = GetAppRelativePath(patchPath, file.FullName);
+                // AddAsync consumes and disposes the payload; the using covers the argument
+                // validation that runs before it takes ownership.
+                using var payload = file.OpenRead();
+                if (file.Extension.Equals(PatchExtension, StringComparison.OrdinalIgnoreCase))
             {
                 // Patch entry: the expected target SHA comes from the corresponding new-version file.
                 var targetFile = Path.Combine(targetPath,
@@ -539,12 +557,12 @@ public class DiffPipeline
                     throw new FileNotFoundException(
                         $"Bundle packing: no new-version file corresponds to patch '{relativePath}'.", targetFile);
 
-                await writer.AddAsync(relativePath, file.OpenRead(), hashAlgorithm.ComputeHash(targetFile),
+                await writer.AddAsync(relativePath, payload, hashAlgorithm.ComputeHash(targetFile),
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                await writer.AddAsync(relativePath, file.OpenRead(), isRaw: true, cancellationToken: cancellationToken)
+                await writer.AddAsync(relativePath, payload, isRaw: true, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
             }
 
@@ -566,51 +584,68 @@ public class DiffPipeline
         }
     }
 
-    /// <summary>
-    /// When the patch directory contains a <see cref="BundleFileName"/> container, verifies its
-    /// package hash and materializes the original loose layout (patches, new files, delete
-    /// manifest) so the rest of the dirty flow runs unchanged. Materialization overwrites
-    /// existing loose copies — the bundle is the source of truth in bundle mode.
-    /// </summary>
-    private static async Task MaterializeBundleIfNeeded(string patchPath, CancellationToken cancellationToken)
-    {
-        var bundlePath = Path.Combine(patchPath, BundleFileName);
-        if (!File.Exists(bundlePath))
-            return;
-
-        using var reader = BundleReader.OpenFile(bundlePath);
-        foreach (var entry in reader.Entries)
+        /// <summary>
+        /// When the patch directory contains a <see cref="BundleFileName"/> container, verifies its
+        /// package hash and materializes the original loose layout (patches, new files, delete
+        /// manifest) so the rest of the dirty flow runs unchanged. Materialization is confined to
+        /// <paramref name="patchPath"/> and verifies every entry's SHA256; it overwrites existing
+        /// loose copies — the bundle is the source of truth in bundle mode.
+        /// </summary>
+        private static async Task MaterializeBundleIfNeeded(string patchPath, CancellationToken cancellationToken)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var target = Path.Combine(patchPath, entry.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-            var directory = Path.GetDirectoryName(target);
-            if (!string.IsNullOrEmpty(directory))
-                Directory.CreateDirectory(directory);
+            var bundlePath = Path.Combine(patchPath, BundleFileName);
+            if (!File.Exists(bundlePath))
+                return;
 
-            using (var entryStream = reader.OpenEntryStream(entry))
-            using (var file = File.Create(target))
-                await entryStream.CopyToAsync(file, 1024 * 1024, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                using var reader = BundleReader.OpenFile(bundlePath);
+                await reader.ExtractToDirectoryAsync(patchPath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (PatchException ex)
+            {
+                // The bundle is the whole download and it is unusable. Log before rethrowing: at
+                // this point not a single application file has been touched.
+                GeneralTracer.Error(
+                    $"DiffPipeline: bundle '{bundlePath}' is unusable, no application file has been modified. {ex.Message}", ex);
+                throw;
+            }
         }
-    }
 
-    /// <summary>
-    /// Computes the application-relative path for a file, with forward-slash separators and no URL
-    /// escaping on every target framework — the stable contract passed to
-    /// <see cref="DiffPipelineOptions.FullFileFallback"/> (directly usable as a URL fragment).
-    /// </summary>
-    private static string GetAppRelativePath(string appPath, string appFilePath)
-    {
+        /// <summary>
+        /// Computes the application-relative path for a file, with forward-slash separators and no URL
+        /// escaping on every target framework — the stable contract passed to
+        /// <see cref="DiffPipelineOptions.FullFileFallback"/> (directly usable as a URL fragment).
+        /// </summary>
+        /// <exception cref="ArgumentException">Thrown (netstandard2.0 builds) when the file is not located under the root.</exception>
+        private static string GetAppRelativePath(string appPath, string appFilePath)
+        {
 #if NET6_0_OR_GREATER
-        var relative = Path.GetRelativePath(appPath, appFilePath);
+            var relative = Path.GetRelativePath(appPath, appFilePath);
 #else
-        string rootPath = appPath;
-        if (!rootPath.EndsWith("/") && !rootPath.EndsWith("\\"))
-            rootPath += "/";
-        var relative = Uri.UnescapeDataString(
-            new Uri(rootPath).MakeRelativeUri(new Uri(appFilePath)).ToString());
+            // netstandard2.0 has no Path.GetRelativePath, and URI arithmetic is not a substitute:
+            // it rejects relative roots (".\app") and unescaped Unix roots, and rewrites paths that
+            // contain '#', '%' or '?'. Derive the path textually from canonicalised paths instead.
+            var root = Path.GetFullPath(appPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var full = Path.GetFullPath(appFilePath);
+            var comparison = Path.DirectorySeparatorChar == '\\'
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            bool isUnderRoot = full.StartsWith(root, comparison)
+                               && full.Length > root.Length
+                               && (full[root.Length] == Path.DirectorySeparatorChar
+                                   || full[root.Length] == Path.AltDirectorySeparatorChar);
+            if (!isUnderRoot)
+            {
+                throw new ArgumentException(
+                    $"'{appFilePath}' is not located under '{appPath}'.", nameof(appFilePath));
+            }
+
+            var relative = full.Substring(root.Length + 1);
 #endif
-        return relative.Replace('\\', '/');
-    }
+            return relative.Replace('\\', '/');
+        }
 
     /// <summary>
     /// Processes the deletion manifest (generalupdate.delete.json) and removes obsolete files from the application directory.

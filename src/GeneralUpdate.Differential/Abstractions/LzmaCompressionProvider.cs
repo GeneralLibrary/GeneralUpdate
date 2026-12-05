@@ -47,15 +47,21 @@ namespace GeneralUpdate.Differential.Abstractions
         public byte FormatVersion => 0x03;
 
         /// <inheritdoc/>
+        /// <remarks>
+        /// The stream honours <paramref name="cancellationToken"/>: while buffering, and about
+        /// every 4 KB of input during the compression that runs on disposal (which is skipped
+        /// entirely, throwing <see cref="OperationCanceledException"/>, when already cancelled).
+        /// </remarks>
         public Stream CreateCompressStream(Stream output, CancellationToken cancellationToken = default)
         {
-            return new LzmaEncoderStream(output, _properties.Level, leaveOpen: true);
+            return new LzmaEncoderStream(output, _properties.Level, leaveOpen: true, cancellationToken);
         }
 
         /// <inheritdoc/>
+        /// <remarks>The stream checks <paramref name="cancellationToken"/> before every 64 KB decode chunk.</remarks>
         public Stream CreateDecompressStream(Stream input, CancellationToken cancellationToken = default)
         {
-            return new LzmaDecoderStream(input, leaveOpen: true);
+            return new LzmaDecoderStream(input, leaveOpen: true, cancellationToken);
         }
     }
 }

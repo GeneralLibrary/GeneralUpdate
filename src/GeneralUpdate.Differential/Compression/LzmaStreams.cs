@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Threading;
+using GeneralUpdate.Differential.Compression;
 using GeneralUpdate.Differential.Compression.LZMA;
 
 namespace GeneralUpdate.Differential.Compression
@@ -15,6 +17,11 @@ namespace GeneralUpdate.Differential.Compression
     /// size, LZMA data terminated by an end marker. Property bytes first are consumed by
     /// <see cref="Encoder.WriteCoderProperties"/>; the size field makes decoding self-describing
     /// and allows cross-verification with standard LZMA tooling.
+    /// <para>
+    /// The cancellation token passed to the constructor is honoured: compression (which runs inside
+    /// <see cref="Dispose(bool)"/>) is checked about every 4 KB of input and is skipped entirely
+    /// when the operation was already cancelled, throwing <see cref="OperationCanceledException"/>.
+    /// </para>
     /// </remarks>
     internal sealed class LzmaEncoderStream : Stream
     {
@@ -35,16 +42,18 @@ namespace GeneralUpdate.Differential.Compression
         private readonly Stream _output;
         private readonly bool _leaveOpen;
         private readonly int _level;
+        private readonly CancellationToken _cancellationToken;
         private readonly MemoryStream _input = new MemoryStream();
         private bool _finished;
 
-        internal LzmaEncoderStream(Stream output, int level, bool leaveOpen)
+        internal LzmaEncoderStream(Stream output, int level, bool leaveOpen, CancellationToken cancellationToken)
         {
             _output = output ?? throw new ArgumentNullException(nameof(output));
             if (level < 1 || level > LevelCount)
                 throw new ArgumentOutOfRangeException(nameof(level), "LZMA level must be within 1..9.");
             _level = level;
             _leaveOpen = leaveOpen;
+            _cancellationToken = cancellationToken;
         }
 
         public override bool CanRead => false;
@@ -93,6 +102,11 @@ namespace GeneralUpdate.Differential.Compression
 
         private void CompressAll()
         {
+            // The whole compression runs inside Dispose. Without the checkpoints here and in the
+            // progress callback, cancelling the operation would still wait for the entire input
+            // to be compressed, and would then publish a patch nobody asked for.
+            _cancellationToken.ThrowIfCancellationRequested();
+
             var encoder = new Encoder();
             var propIds = new[]
             {
@@ -124,8 +138,24 @@ namespace GeneralUpdate.Differential.Compression
             WriteInt64LittleEndian(-1, _output);
 
             _input.Position = 0;
-            encoder.Code(_input, _output, _input.Length, _input.Length, null);
+            encoder.Code(_input, _output, _input.Length, _input.Length, new CancellationProgress(_cancellationToken));
             _output.Flush();
+        }
+
+        /// <summary>
+        /// Turns the encoder's progress callback into a cancellation checkpoint. The SDK reports
+        /// progress roughly every 4 KB of input, which bounds the cancellation latency.
+        /// </summary>
+        private sealed class CancellationProgress : ICodeProgress
+        {
+            private readonly CancellationToken _cancellationToken;
+
+            internal CancellationProgress(CancellationToken cancellationToken)
+            {
+                _cancellationToken = cancellationToken;
+            }
+
+            public void SetProgress(long inSize, long outSize) => _cancellationToken.ThrowIfCancellationRequested();
         }
 
         private static void WriteInt64LittleEndian(long value, Stream output)
@@ -155,6 +185,7 @@ namespace GeneralUpdate.Differential.Compression
     /// Incremental stream adapter over the vendored LZMA decoder: reads the 13-byte ALONE header,
     /// then decodes on demand. Managed memory is bounded by the decode chunk buffer plus the
     /// dictionary-sized sliding window (owned by the vendored decoder); no buffering of output.
+    /// The cancellation token passed to the constructor is checked before every 64 KB decode chunk.
     /// </summary>
     internal sealed class LzmaDecoderStream : Stream
     {
@@ -164,6 +195,7 @@ namespace GeneralUpdate.Differential.Compression
 
         private readonly Stream _input;
         private readonly bool _leaveOpen;
+        private readonly CancellationToken _cancellationToken;
         private readonly LZMA.Decoder _decoder = new LZMA.Decoder();
         private readonly byte[] _chunkBuffer = new byte[ChunkSize + SlackSize];
         private readonly byte[] _pending = new byte[SlackSize];
@@ -172,12 +204,13 @@ namespace GeneralUpdate.Differential.Compression
         private bool _begun;
         private bool _finished;
 
-        internal LzmaDecoderStream(Stream input, bool leaveOpen)
+        internal LzmaDecoderStream(Stream input, bool leaveOpen, CancellationToken cancellationToken)
         {
             _input = input ?? throw new ArgumentNullException(nameof(input));
             if (!_input.CanRead)
                 throw new ArgumentException("LZMA input stream must be readable.", nameof(input));
             _leaveOpen = leaveOpen;
+            _cancellationToken = cancellationToken;
         }
 
         public override bool CanRead => true;
@@ -214,6 +247,7 @@ namespace GeneralUpdate.Differential.Compression
 
             while (total < count && !_finished)
             {
+                _cancellationToken.ThrowIfCancellationRequested();
                 int wanted = Math.Min(count - total, ChunkSize);
                 // Wraps _chunkBuffer without copying; write position starts at 0.
                 var chunk = new MemoryStream(_chunkBuffer);

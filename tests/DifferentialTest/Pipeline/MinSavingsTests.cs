@@ -89,6 +89,30 @@ namespace DifferentialTest.Pipeline
         }
 
         [Fact]
+        public async Task BlacklistedFormat_IsNeverShippedVerbatim()
+        {
+            // Dirty never copies .pdb/.json/... files into the application directory, so for those
+            // the patch is the only delivery path: it must be kept even when it saves nothing.
+            var oldContent = new byte[64 * 1024];
+            var newContent = new byte[64 * 1024];
+            new Random(33).NextBytes(oldContent);
+            new Random(44).NextBytes(newContent);
+            string source = Path.Combine(_testDir, "src");
+            string target = Path.Combine(_testDir, "tgt");
+            Directory.CreateDirectory(source);
+            Directory.CreateDirectory(target);
+            File.WriteAllBytes(Path.Combine(source, "symbols.pdb"), oldContent);
+            File.WriteAllBytes(Path.Combine(target, "symbols.pdb"), newContent);
+            string patchDir = Path.Combine(_testDir, "patch");
+
+            await new DiffPipelineBuilder().WithMinSavings(0.05).Build().CleanAsync(source, target, patchDir);
+
+            var files = Directory.EnumerateFiles(patchDir, "*", SearchOption.AllDirectories).ToList();
+            Assert.Contains(files, f => f.EndsWith("symbols.pdb.patch", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(files, f => Path.GetFileName(f).Equals("symbols.pdb", StringComparison.OrdinalIgnoreCase));
+        }
+
+        [Fact]
         public async Task DisabledByDefault_NeverDiscards()
         {
             var oldContent = Content(128 * 1024, 0x10);

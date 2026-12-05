@@ -4,7 +4,7 @@ using GeneralUpdate.Differential.Abstractions;
 
 namespace GeneralUpdate.Differential.Formats
 {
-    /// <summary>Result of parsing a BSDIFF patch header: layout lengths, compression format and footer.</summary>
+    /// <summary>Result of parsing a BSDIFF patch header: layout lengths, compression format, footer and seek convention.</summary>
     internal readonly struct PatchFormatInfo
     {
         /// <summary>Creates a fully populated header parse result.</summary>
@@ -14,7 +14,8 @@ namespace GeneralUpdate.Differential.Formats
             long newSize,
             byte compressionFormat,
             int headerSize,
-            PatchFooter? footer)
+            PatchFooter? footer,
+            bool seekBeforeRead)
         {
             ControlLength = controlLength;
             DiffLength = diffLength;
@@ -22,6 +23,7 @@ namespace GeneralUpdate.Differential.Formats
             CompressionFormat = compressionFormat;
             HeaderSize = headerSize;
             Footer = footer;
+            SeekBeforeRead = seekBeforeRead;
         }
 
         /// <summary>Length of the compressed control block.</summary>
@@ -33,7 +35,7 @@ namespace GeneralUpdate.Differential.Formats
         /// <summary>Size of the file the patch produces.</summary>
         public long NewSize { get; }
 
-        /// <summary>Compression format version byte (see <see cref="BsdiffFormat"/>).</summary>
+        /// <summary>Bare compression format id (see <see cref="BsdiffFormat"/>); the footer flag is stripped.</summary>
         public byte CompressionFormat { get; }
 
         /// <summary>32 (legacy header) or 33 (extended header).</summary>
@@ -41,6 +43,13 @@ namespace GeneralUpdate.Differential.Formats
 
         /// <summary>The integrity footer when present; <c>null</c> for legacy patches.</summary>
         public PatchFooter? Footer { get; }
+
+        /// <summary>
+        /// Seek convention of the control tuples: <c>true</c> when <c>ctrl[2]</c> must be applied
+        /// before this tuple's diff read (patches of this version), <c>false</c> when it is applied
+        /// at the end of the tuple (every footer-less format released before 10.6.0).
+        /// </summary>
+        public bool SeekBeforeRead { get; }
     }
 
     /// <summary>
@@ -48,10 +57,16 @@ namespace GeneralUpdate.Differential.Formats
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Format identification: patches carrying a <see cref="PatchFooter"/> are anchored by its magic —
-    /// the byte at offset 32 is always interpreted as the compression format version. Legacy
-    /// (footer-less) patches fall back to the historical heuristic of peeking that byte; a byte that
-    /// is not a known format version means the patch uses a 32-byte header with BZip2 data.
+    /// Format identification, in order of precedence:
+    /// <list type="bullet">
+    ///   <item><description>Header format byte with <see cref="PatchFooter.HeaderFlag"/> set (0x80-0x83):
+    ///   a patch of this version. The integrity footer is mandatory — a missing or damaged trailer is a
+    ///   <see cref="PatchFormatException"/>, never a downgrade to legacy semantics.</description></item>
+    ///   <item><description>Bare format byte 0x00-0x02 without footer: a footer-less patch written by a
+    ///   release before 10.6.0 (33-byte header).</description></item>
+    ///   <item><description>Anything else: an upstream BSDIFF40 patch, i.e. a 32-byte header followed by
+    ///   BZip2 data that necessarily starts with <c>'B'</c>.</description></item>
+    /// </list>
     /// </para>
     /// <para>
     /// <see cref="Read"/> requires a readable seekable stream and always restores the stream position
@@ -61,7 +76,10 @@ namespace GeneralUpdate.Differential.Formats
     internal static class PatchFormatDetector
     {
         /// <summary>Parses the patch header from a stream positioned anywhere.</summary>
-        /// <exception cref="PatchFormatException">Thrown for invalid magic or negative block lengths.</exception>
+        /// <exception cref="PatchFormatException">
+        /// Thrown when the patch is truncated or structurally invalid: bad magic, negative or
+        /// out-of-range block lengths, an unrecognised format byte, or a footer that is mandatory but absent.
+        /// </exception>
         internal static PatchFormatInfo Read(Stream patchStream)
         {
             if (!patchStream.CanRead)
@@ -74,7 +92,18 @@ namespace GeneralUpdate.Differential.Formats
             {
                 patchStream.Seek(0, SeekOrigin.Begin);
 
-                byte[] header = BsdiffFormat.ReadExactly(patchStream, BsdiffFormat.HeaderSize);
+                byte[] header;
+                try
+                {
+                    header = BsdiffFormat.ReadExactly(patchStream, BsdiffFormat.HeaderSize);
+                }
+                catch (EndOfStreamException ex)
+                {
+                    // A short header is a format failure like any other, so that callers which
+                    // recover from PatchException (e.g. the full-file fallback) also recover from it.
+                    throw new PatchFormatException(
+                        $"Corrupt patch: the header is truncated ({patchStream.Length} of {BsdiffFormat.HeaderSize} bytes).", ex);
+                }
 
                 long signature = BsdiffFormat.ReadInt64(header, 0);
                 if (signature != BsdiffFormat.FileSignature)
@@ -86,41 +115,81 @@ namespace GeneralUpdate.Differential.Formats
                 if (controlLength < 0 || diffLength < 0 || newSize < 0)
                     throw new PatchFormatException("Corrupt patch: negative length in header.");
 
+                long streamLength = patchStream.Length;
                 PatchFooter? footer = PatchFooter.TryRead(patchStream, out var parsed) ? parsed : null;
+                // Everything after the header and before the trailer (when there is one).
+                long bodyLength = footer != null ? streamLength - PatchFooter.Size : streamLength;
+
+                bool hasFormatByte = streamLength > BsdiffFormat.HeaderSize;
+                byte headerByte = hasFormatByte ? BsdiffFormat.ReadExactly(patchStream, 1)[0] : (byte)0;
 
                 byte compressionFormat;
                 int headerSize;
-                if (footer != null)
+                bool seekBeforeRead;
+                if ((headerByte & PatchFooter.HeaderFlag) != 0)
                 {
-                    // Footer magic anchors the format: peek the byte at offset 32 (the 32-byte
-                    // header buffer itself ends at index 31).
-                    compressionFormat = BsdiffFormat.ReadExactly(patchStream, 1)[0];
+                    compressionFormat = (byte)(headerByte & PatchFooter.CompressionFormatMask);
                     headerSize = BsdiffFormat.ExtendedHeaderSize;
+                    seekBeforeRead = true;
+                    if (footer == null)
+                    {
+                        throw new PatchFormatException(
+                            $"Corrupt patch: the header (format byte 0x{headerByte:X2}) declares an integrity footer, " +
+                            "but the trailer is missing or damaged. The patch is truncated or was altered; " +
+                            "it must be re-downloaded or regenerated.");
+                    }
                 }
-                else if (patchStream.Length > BsdiffFormat.HeaderSize)
+                else if (footer != null)
                 {
-                    // Legacy heuristic: peek byte 32; a known format version means an extended header,
-                    // anything else is the first byte of compressed BZip2 data.
-                    byte candidate = BsdiffFormat.ReadExactly(patchStream, 1)[0];
-                    if (IsKnownFormatVersion(candidate))
-                    {
-                        compressionFormat = candidate;
-                        headerSize = BsdiffFormat.ExtendedHeaderSize;
-                    }
-                    else
-                    {
-                        compressionFormat = BsdiffFormat.BZip2FormatVersion;
-                        headerSize = BsdiffFormat.HeaderSize;
-                    }
+                    // Without the header flag the seek convention of the control tuples is unknown,
+                    // so applying would be a guess. Never guess with a file's contents.
+                    throw new PatchFormatException(
+                        $"Corrupt patch: an integrity footer is present but the header format byte 0x{headerByte:X2} " +
+                        "does not announce one. Patches must be generated and applied with the same version of GeneralUpdate.Differential.");
+                }
+                else if (hasFormatByte && IsLegacyFormatVersion(headerByte))
+                {
+                    // Footer-less patch written by a release before 10.6.0 (33-byte header).
+                    compressionFormat = headerByte;
+                    headerSize = BsdiffFormat.ExtendedHeaderSize;
+                    seekBeforeRead = false;
+                }
+                else if (hasFormatByte && headerByte == BsdiffFormat.LzmaFormatVersion)
+                {
+                    // LZMA is younger than the footer flag, so no released writer ever emitted it bare.
+                    throw new PatchFormatException(
+                        $"Corrupt patch: compression format 0x03 (LZMA) is only valid with an integrity footer " +
+                        $"(header byte 0x{PatchFooter.EncodeHeaderByte(BsdiffFormat.LzmaFormatVersion):X2}); got 0x03.");
+                }
+                else if (!hasFormatByte || headerByte == Bzip2StreamFirstByte)
+                {
+                    // Upstream BSDIFF40: 32-byte header, the blocks start right away with BZip2 data.
+                    compressionFormat = BsdiffFormat.BZip2FormatVersion;
+                    headerSize = BsdiffFormat.HeaderSize;
+                    seekBeforeRead = false;
                 }
                 else
                 {
-                    // File ends exactly at 32 bytes (degenerate case).
-                    compressionFormat = BsdiffFormat.BZip2FormatVersion;
-                    headerSize = BsdiffFormat.HeaderSize;
+                    throw new PatchFormatException(
+                        $"Corrupt patch: unrecognised header byte 0x{headerByte:X2} at offset {BsdiffFormat.HeaderSize} " +
+                        $"(neither a compression format id nor the start of BZip2 data).");
                 }
 
-                return new PatchFormatInfo(controlLength, diffLength, newSize, compressionFormat, headerSize, footer);
+                // Resolve the provider here as well: an unsupported format is a format failure, not a
+                // late surprise after the base file has already been hashed.
+                ResolveProvider(compressionFormat);
+
+                // The control and diff blocks must lie inside the body. Written as ordered
+                // comparisons on non-negative values, so no sum can overflow.
+                long available = bodyLength - headerSize;
+                if (available < 0 || controlLength > available || diffLength > available - controlLength)
+                {
+                    throw new PatchFormatException(
+                        $"Corrupt patch: truncated body — the header places the control and diff blocks beyond the end of " +
+                        $"the patch ({headerSize} + {controlLength} + {diffLength} bytes needed, {Math.Max(available, 0)} available).");
+                }
+
+                return new PatchFormatInfo(controlLength, diffLength, newSize, compressionFormat, headerSize, footer, seekBeforeRead);
             }
             finally
             {
@@ -129,7 +198,7 @@ namespace GeneralUpdate.Differential.Formats
         }
 
         /// <summary>
-        /// Resolves the decompression provider for a patch's compression format byte.
+        /// Resolves the decompression provider for a patch's bare compression format id.
         /// </summary>
         /// <exception cref="PatchFormatException">
         /// Thrown when the format is unknown, or when it is Brotli on a netstandard2.0 build
@@ -153,7 +222,7 @@ namespace GeneralUpdate.Differential.Formats
 #endif
                 BsdiffFormat.LzmaFormatVersion => new LzmaCompressionProvider(),
                 _ => throw new PatchFormatException(
-                    $"Corrupt patch: unsupported compression format version 0x{compressionFormat:X2}. " +
+                    $"Corrupt patch: unsupported compression format 0x{compressionFormat:X2}. " +
                     $"This build understands 0x00 (BZip2), 0x01 (Deflate), 0x03 (LZMA){FormatHints()}.")
             };
 
@@ -167,13 +236,14 @@ namespace GeneralUpdate.Differential.Formats
             }
         }
 
-        private static bool IsKnownFormatVersion(byte candidate)
+        private const byte Bzip2StreamFirstByte = (byte)'B';
+
+        /// <summary>Format ids that released writers emitted without a footer flag.</summary>
+        private static bool IsLegacyFormatVersion(byte candidate)
         {
-            // Only formats ResolveProvider can actually handle.
             return candidate == BsdiffFormat.BZip2FormatVersion
                    || candidate == BsdiffFormat.DeflateFormatVersion
-                   || candidate == BsdiffFormat.BrotliFormatVersion
-                   || candidate == BsdiffFormat.LzmaFormatVersion;
+                   || candidate == BsdiffFormat.BrotliFormatVersion;
         }
     }
 }

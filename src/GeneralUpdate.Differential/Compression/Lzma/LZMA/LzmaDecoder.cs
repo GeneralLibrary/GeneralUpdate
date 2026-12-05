@@ -381,25 +381,32 @@ namespace GeneralUpdate.Differential.Compression.LZMA
 			// solid=true keeps the sliding window and its position; only the write target changes.
 			m_OutWindow.Init(chunkTarget, true);
 
-			int produced = 0;
-			while (produced < count)
+			try
 			{
-				if (_incOutSize >= 0 && (UInt64)_incOutSize <= _incNowPos64)
+				int produced = 0;
+				while (produced < count)
 				{
-					_incFinished = true;
-					break;
+					if (_incOutSize >= 0 && (UInt64)_incOutSize <= _incNowPos64)
+					{
+						_incFinished = true;
+						break;
+					}
+					if (!TryDecodeSymbol())
+					{
+						_incFinished = true;
+						break;
+					}
+					m_OutWindow.Flush();
+					produced = (int)chunkTarget.Position;
 				}
-				if (!TryDecodeSymbol())
-				{
-					_incFinished = true;
-					break;
-				}
-				m_OutWindow.Flush();
-				produced = (int)chunkTarget.Position;
+				return produced;
 			}
-
-			m_OutWindow.ReleaseStream();
-			return produced;
+			finally
+			{
+				// Also on cancellation or a data error: the window must not keep a reference to a
+				// chunk target that has gone away.
+				m_OutWindow.ReleaseStream();
+			}
 		}
 
 		public void Code(System.IO.Stream inStream, System.IO.Stream outStream,
