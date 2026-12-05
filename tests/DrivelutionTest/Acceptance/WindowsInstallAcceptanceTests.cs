@@ -5,52 +5,27 @@ using GeneralUpdate.Drivelution.Core.Execution;
 using GeneralUpdate.Drivelution.Core.Utilities;
 using GeneralUpdate.Drivelution.Windows.Implementation;
 using System.Diagnostics;
-using System.Security.Principal;
 
 namespace DrivelutionTest.Acceptance;
 
 /// <summary>
-/// REAL driver-store acceptance tests for disposable VMs — they perform actual installs and
-/// rollbacks via pnputil and are therefore GATED behind two conditions:
-///   1. Environment variable DRIVELUTION_ACCEPTANCE=1 (set by scripts/acceptance/run-windows-acceptance.ps1)
-///   2. The process runs elevated (administrator)
+/// REAL driver-store acceptance tests for disposable VMs: they perform actual installs and
+/// rollbacks via pnputil, so they run only when <see cref="AcceptanceGate"/> is armed — see the
+/// conditions there and the preconditions in scripts/acceptance/run-windows-acceptance.ps1.
 /// Install/rollback runs against a caller-provided test driver package passed via
 /// DRIVELUTION_ACCEPTANCE_INF (an INF inside a package directory; use a test-signed or
-/// otherwise approved package — see the acceptance script's preconditions).
-/// Without these, every test self-skips so normal CI stays green.
+/// otherwise approved package). Otherwise the tests are reported as skipped, with the reason:
+/// normal CI stays green without ever passing a gate that was not exercised.
 /// </summary>
 public class WindowsInstallAcceptanceTests
 {
-    private static bool ShouldRun =>
-        OperatingSystem.IsWindows() &&
-        Environment.GetEnvironmentVariable("DRIVELUTION_ACCEPTANCE") == "1" &&
-        IsElevated() &&
-        !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DRIVELUTION_ACCEPTANCE_INF"));
-
-    private static bool IsElevated()
-    {
-        try
-        {
-            using var identity = WindowsIdentity.GetCurrent();
-            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static string InfPath =>
-        Path.GetFullPath(Environment.GetEnvironmentVariable("DRIVELUTION_ACCEPTANCE_INF")!);
+    private static string InfPath => AcceptanceGate.InfPath;
 
     private static readonly List<string> TempRoots = new();
 
-    [Fact]
+    [WindowsAcceptanceFact]
     public async Task Acceptance_Install_ThenRollback_RoundTrip()
     {
-        if (!ShouldRun)
-            return;
-
         var originalName = Path.GetFileName(InfPath);
         var updater = CreateUpdater();
         await CleanupLeftoversAsync(originalName);
@@ -97,12 +72,9 @@ public class WindowsInstallAcceptanceTests
         }
     }
 
-    [Fact]
+    [WindowsAcceptanceFact]
     public async Task Acceptance_InstalledBackupHook_ExportsStorePackage()
     {
-        if (!ShouldRun)
-            return;
-
         var originalName = Path.GetFileName(InfPath);
         await CleanupLeftoversAsync(originalName);
 
