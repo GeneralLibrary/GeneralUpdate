@@ -11,6 +11,13 @@ namespace GeneralUpdate.Extension.Concurrency;
 /// The lock self-heals: if the owning process dies, the OS releases the handle and the
 /// next acquirer succeeds — there are no stale locks to clean up.
 /// </summary>
+/// <remarks>
+/// The lock file is never deleted. Mutual exclusion is tied to the open handle, not to the
+/// pathname: once the handle is closed, another process can open the file, and deleting the
+/// pathname afterwards would let a third process create a new file under the same name and
+/// lock it while the second process still holds the old one. A leftover zero-byte file is
+/// harmless — the next acquirer opens it.
+/// </remarks>
 internal sealed class FileLock : IDisposable
 {
     private readonly FileStream? _stream;
@@ -62,17 +69,11 @@ internal sealed class FileLock : IDisposable
         }
     }
 
+    /// <summary>
+    /// Releases the lock by closing the handle. The lock file stays where it is.
+    /// </summary>
     public void Dispose()
     {
-        if (_stream == null) return;
-        _stream.Dispose();
-        try
-        {
-            File.Delete(_stream.Name);
-        }
-        catch
-        {
-            // Best effort — a leftover zero-byte lock file is harmless (next acquirer truncates it).
-        }
+        _stream?.Dispose();
     }
 }

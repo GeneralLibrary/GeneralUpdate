@@ -32,10 +32,13 @@ public class AssemblyContextExtensionLoader : IExtensionLoader, IDisposable
 
     private readonly ConcurrentDictionary<string, LoadedRecord> _loaded =
         new(StringComparer.OrdinalIgnoreCase);
+    // One load or unload of an extension at a time: two concurrent activations must not both
+    // create a load context and drop one of them out of the record.
+    private readonly SemaphoreSlim _loadGate = new(1, 1);
     private bool _disposed;
 
     /// <inheritdoc/>
-    public Task<LoadedExtension> LoadAsync(ExtensionMetadata metadata, string extensionDirectory, CancellationToken cancellationToken = default)
+    public async Task<LoadedExtension> LoadAsync(ExtensionMetadata metadata, string extensionDirectory, CancellationToken cancellationToken = default)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(AssemblyContextExtensionLoader));
         if (metadata == null) throw new ArgumentNullException(nameof(metadata));
@@ -45,8 +48,12 @@ public class AssemblyContextExtensionLoader : IExtensionLoader, IDisposable
         // Reuse the existing load context when the extension is already loaded.
         if (_loaded.TryGetValue(extensionId, out var existing))
         {
-            return Task.FromResult(existing.Loaded);
+            return existing.Loaded;
         }
+
+        // `LoadFromAssemblyPath` needs an absolute path; a relative `ExtensionsDirectory`
+        // (e.g. the documented "./extensions") would throw here.
+        extensionDirectory = Path.GetFullPath(extensionDirectory);
 
         var mainAssemblyPath = FindMainAssembly(extensionDirectory, metadata.Name);
         if (mainAssemblyPath == null)
@@ -56,55 +63,76 @@ public class AssemblyContextExtensionLoader : IExtensionLoader, IDisposable
                 "Expected '{name}.dll' or a single .dll file in the extension directory.");
         }
 
-        GeneralTracer.Info($"AssemblyContextExtensionLoader: loading '{extensionId}' from '{mainAssemblyPath}' into an isolated AssemblyLoadContext.");
-
-        var loadContext = new ExtensionLoadContext(extensionId, mainAssemblyPath);
-        LoadedExtension loaded;
+        await _loadGate.WaitAsync(cancellationToken);
         try
         {
-            var assembly = loadContext.LoadFromAssemblyPath(mainAssemblyPath);
-            var entryPoint = CreateEntryPoint(loadContext, assembly, extensionId);
-
-            loaded = new LoadedExtension
+            if (_loaded.TryGetValue(extensionId, out existing))
             {
-                ExtensionId = extensionId,
-                Version = metadata.Version,
-                Directory = extensionDirectory,
-                EntryPoint = entryPoint,
-                Assembly = assembly
-            };
-        }
-        catch
-        {
-            loadContext.Unload();
-            throw;
-        }
+                return existing.Loaded;
+            }
 
-        _loaded[extensionId] = new LoadedRecord(loadContext, loaded, new WeakReference(loadContext));
-        return Task.FromResult(loaded);
+            GeneralTracer.Info($"AssemblyContextExtensionLoader: loading '{extensionId}' from '{mainAssemblyPath}' into an isolated AssemblyLoadContext.");
+
+            var loadContext = new ExtensionLoadContext(extensionId, mainAssemblyPath);
+            LoadedExtension loaded;
+            try
+            {
+                var assembly = loadContext.LoadFromAssemblyPath(mainAssemblyPath);
+                var entryPoint = CreateEntryPoint(loadContext, assembly, extensionId);
+
+                loaded = new LoadedExtension
+                {
+                    ExtensionId = extensionId,
+                    Version = metadata.Version,
+                    Directory = extensionDirectory,
+                    EntryPoint = entryPoint,
+                    Assembly = assembly
+                };
+            }
+            catch
+            {
+                loadContext.Unload();
+                throw;
+            }
+
+            _loaded[extensionId] = new LoadedRecord(loadContext, loaded, new WeakReference(loadContext));
+            return loaded;
+        }
+        finally
+        {
+            _loadGate.Release();
+        }
     }
 
     /// <inheritdoc/>
-    public Task UnloadAsync(string extensionId, CancellationToken cancellationToken = default)
+    public async Task UnloadAsync(string extensionId, CancellationToken cancellationToken = default)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(AssemblyContextExtensionLoader));
 
-        if (_loaded.TryRemove(extensionId, out var record))
+        await _loadGate.WaitAsync(cancellationToken);
+        try
         {
-            GeneralTracer.Info($"AssemblyContextExtensionLoader: unloading '{extensionId}'.");
-            var loadContext = record.LoadContext;
-            var contextRef = record.LoadContextReference;
-            record = null!; // release the strong reference BEFORE GC passes
+            if (_loaded.TryRemove(extensionId, out var record))
+            {
+                GeneralTracer.Info($"AssemblyContextExtensionLoader: unloading '{extensionId}'.");
+                var loadContext = record.LoadContext;
+                var contextRef = record.LoadContextReference;
+                record = null!; // release the strong reference BEFORE GC passes
 
-            loadContext.Unload();
-            WaitForUnload(contextRef);
+                loadContext.Unload();
+                WaitForUnload(contextRef);
+            }
+            else
+            {
+                GeneralTracer.Warn($"AssemblyContextExtensionLoader: unload requested for an extension that is not loaded. ExtensionId={extensionId}");
+            }
         }
-        else
+        finally
         {
-            GeneralTracer.Warn($"AssemblyContextExtensionLoader: unload requested for an extension that is not loaded. ExtensionId={extensionId}");
+            _loadGate.Release();
         }
 
-        return Task.CompletedTask;
+        await Task.CompletedTask;
     }
 
     /// <summary>
@@ -164,26 +192,40 @@ public class AssemblyContextExtensionLoader : IExtensionLoader, IDisposable
 
     private static IExtensionEntryPoint? CreateEntryPoint(ExtensionLoadContext loadContext, Assembly assembly, string extensionId)
     {
+        Type? entryType;
         try
         {
-            var entryType = assembly.GetTypes()
+            entryType = assembly.GetTypes()
                 .FirstOrDefault(t =>
                     !t.IsAbstract &&
                     typeof(IExtensionEntryPoint).IsAssignableFrom(t));
-
-            if (entryType == null)
-            {
-                GeneralTracer.Info($"AssemblyContextExtensionLoader: no IExtensionEntryPoint found in '{extensionId}'; loading without an entry instance.");
-                return null;
-            }
-
-            var instance = Activator.CreateInstance(entryType);
-            return instance as IExtensionEntryPoint;
         }
         catch (Exception ex)
         {
-            GeneralTracer.Warn($"AssemblyContextExtensionLoader: failed to create the entry point for '{extensionId}'. {ex.Message}");
+            // Types cannot be reflected over (a missing dependency, a type-load error): the
+            // extension never started, and reporting a load would lie to the host.
+            GeneralTracer.Error($"AssemblyContextExtensionLoader: the types of '{extensionId}' cannot be loaded. {ex.Message}");
+            throw new InvalidOperationException(
+                $"Failed to inspect the types of extension '{extensionId}' (a dependency may be missing).", ex);
+        }
+
+        if (entryType == null)
+        {
+            GeneralTracer.Info($"AssemblyContextExtensionLoader: no IExtensionEntryPoint found in '{extensionId}'; loading without an entry instance.");
             return null;
+        }
+
+        try
+        {
+            return (IExtensionEntryPoint?)Activator.CreateInstance(entryType);
+        }
+        catch (Exception ex)
+        {
+            // A throwing entry-point constructor is a failed load, not a load without a
+            // feature entry point: the cached record would block every later attempt.
+            GeneralTracer.Error($"AssemblyContextExtensionLoader: the entry point of '{extensionId}' threw during construction. {ex.Message}");
+            throw new InvalidOperationException(
+                $"The entry point of extension '{extensionId}' threw during construction.", ex);
         }
     }
 
@@ -193,8 +235,14 @@ public class AssemblyContextExtensionLoader : IExtensionLoader, IDisposable
     /// </summary>
     private sealed class ExtensionLoadContext : AssemblyLoadContext
     {
-        private readonly AssemblyDependencyResolver _resolver;
-        private readonly string _extensionDirectory;
+        /// <summary>
+        /// Simple name of the host's contract assembly: the type an extension's entry point must
+        /// implement comes from it, so it is never loaded twice under two identities.
+        /// </summary>
+        public static readonly string ContractAssemblyName =
+            typeof(IExtensionEntryPoint).Assembly.GetName().Name!;
+
+        private readonly AssemblyDependencyResolver _resolver;        private readonly string _extensionDirectory;
 
         public ExtensionLoadContext(string extensionId, string mainAssemblyPath)
             : base($"GeneralUpdate.Extension:{extensionId}", isCollectible: true)
@@ -203,8 +251,25 @@ public class AssemblyContextExtensionLoader : IExtensionLoader, IDisposable
             _extensionDirectory = Path.GetDirectoryName(mainAssemblyPath) ?? string.Empty;
         }
 
+        /// <summary>
+        /// The default context's contract assembly. Loaded once and kept by name identity: a
+        /// collectible context that pins a static slot must not collect the shared assembly,
+        /// and every context must answer "is this the host's IExtensionEntryPoint" alike.
+        /// </summary>
+        private static readonly Lazy<Assembly> ContractAssembly = new(
+            () => Default.LoadFromAssemblyName(new AssemblyName(ContractAssemblyName)));
+
         protected override Assembly? Load(AssemblyName assemblyName)
         {
+            // 0. The host's contract assembly is shared before anything extension-local is
+            //    consulted: an extension that ships its own GeneralUpdate.Extension.dll must
+            //    still see the host's IExtensionEntryPoint, or its entry type would not be
+            //    assignable to the host's interface and activation would silently do nothing.
+            if (assemblyName.Name == ContractAssemblyName)
+            {
+                return ContractAssembly.Value;
+            }
+
             // 1. deps.json-based resolution (packages shipped with the extension)
             var resolvedPath = _resolver.ResolveAssemblyToPath(assemblyName);
             if (resolvedPath != null)
@@ -252,6 +317,7 @@ public class AssemblyContextExtensionLoader : IExtensionLoader, IDisposable
             }
         }
 
+        _loadGate.Dispose();
         _disposed = true;
     }
 }

@@ -117,7 +117,10 @@ public sealed class VersionRange
 
     /// <summary>
     /// Parses a range expression. Returns false for empty/invalid input.
-    /// Multiple whitespace-separated comparators are AND-ed (e.g. <c>&gt;=1.0.0 &lt;2.0.0</c>).
+    /// Multiple whitespace-separated comparators are AND-ed (e.g. <c>&gt;=1.0.0 &lt;2.0.0</c>):
+    /// every comparator intersects the interval collected so far, so an incompatible comparator
+    /// narrows (or empties) the range instead of widening it, and an endpoint already excluded
+    /// stays excluded.
     /// </summary>
     public static bool TryParse(string? text, out VersionRange? range)
     {
@@ -126,10 +129,41 @@ public sealed class VersionRange
         var trimmed = text.Trim();
         if (trimmed.Length == 0 || trimmed == "*") { range = Any; return true; }
 
+        // The interval accumulated so far: null bound = unbounded on that side.
         SemVersion? min = null, max = null;
         var minInclusive = false;
         var maxInclusive = false;
         var hasConstraint = false;
+
+        bool IntersectLower(SemVersion bound, bool inclusive)
+        {
+            if (min == null || bound.CompareTo(min.Value) > 0)
+            {
+                min = bound;
+                minInclusive = inclusive;
+            }
+            else if (bound.CompareTo(min.Value) == 0 && !inclusive)
+            {
+                // Same bound, now excluded: exclusion wins over inclusion.
+                minInclusive = false;
+            }
+            return true;
+        }
+
+        bool IntersectUpper(SemVersion bound, bool inclusive)
+        {
+            if (max == null || bound.CompareTo(max.Value) < 0)
+            {
+                max = bound;
+                maxInclusive = inclusive;
+            }
+            else if (bound.CompareTo(max.Value) == 0 && !inclusive)
+            {
+                // Same bound, now excluded: exclusion wins over inclusion.
+                maxInclusive = false;
+            }
+            return true;
+        }
 
         foreach (var rawPart in SplitComparators(trimmed))
         {
@@ -159,45 +193,31 @@ public sealed class VersionRange
             {
                 case "=":
                 case "==":
-                    min = version; minInclusive = true;
-                    max = version; maxInclusive = true;
+                    IntersectLower(version, true);
+                    IntersectUpper(version, true);
                     hasConstraint = true;
                     break;
                 case ">":
-                    if (min == null || version.CompareTo(min!.Value) > 0 || !minInclusive)
-                    {
-                        min = version; minInclusive = false;
-                    }
+                    IntersectLower(version, false);
                     hasConstraint = true;
                     break;
                 case ">=":
-                    if (min == null || version.CompareTo(min!.Value) > 0)
-                    {
-                        min = version; minInclusive = true;
-                    }
-                    else if (version.CompareTo(min!.Value) == 0) { minInclusive = true; }
+                    IntersectLower(version, true);
                     hasConstraint = true;
                     break;
                 case "<":
-                    if (max == null || version.CompareTo(max!.Value) < 0)
-                    {
-                        max = version; maxInclusive = false;
-                    }
+                    IntersectUpper(version, false);
                     hasConstraint = true;
                     break;
                 case "<=":
-                    if (max == null || version.CompareTo(max!.Value) < 0)
-                    {
-                        max = version; maxInclusive = true;
-                    }
-                    else if (version.CompareTo(max!.Value) == 0) { maxInclusive = true; }
+                    IntersectUpper(version, true);
                     hasConstraint = true;
                     break;
                 case "^":
                 case "~":
                     var upper = ComputeCaretOrTildeUpper(version, op == "^");
-                    if (min == null || version.CompareTo(min!.Value) > 0) { min = version; minInclusive = true; }
-                    if (max == null || upper.CompareTo(max!.Value) < 0) { max = upper; maxInclusive = false; }
+                    IntersectLower(version, true);
+                    IntersectUpper(upper, false);
                     hasConstraint = true;
                     break;
                 default:
@@ -206,7 +226,6 @@ public sealed class VersionRange
         }
 
         if (!hasConstraint) { range = Any; return true; }
-        if (min != null && max != null && min.Value.CompareTo(max!.Value) > 0) return false; // inverted interval
 
         range = new VersionRange(min, minInclusive, max, maxInclusive);
         return true;

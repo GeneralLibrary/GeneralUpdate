@@ -38,36 +38,102 @@ public static class GeneralTracer
     /// (kept for backward compatibility; turn off in embedded/hosted scenarios where
     /// the library should not write to the output directory).
     /// </summary>
-    public static bool EnableFileLogging { get; set; } = true;
+    /// <remarks>
+    /// Turning this off also detaches and disposes a log file that was opened before — a
+    /// listener that keeps writing after the switch would ignore it. The initial setup is
+    /// deferred to the first trace message, so an opt-out never requires a writable Logs
+    /// directory in the first place.
+    /// </remarks>
+    public static bool EnableFileLogging
+    {
+        get { lock (_lockObj) { return _enableFileLogging; } }
+        set
+        {
+            lock (_lockObj)
+            {
+                _enableFileLogging = value;
+                if (!value && _fileListener != null)
+                {
+                    Trace.Listeners.Remove(_fileListener);
+                    _fileListener.Flush();
+                    _fileListener.Close();
+                    _fileListener.Dispose();
+                    _fileListener = null;
+                    _currentLogDate = null;
+                }
+            }
+        }
+    }
+
+    private static bool _enableFileLogging = true;
 
     /// <summary>
     /// Enable/disable the default console trace listener. Default: true.
     /// </summary>
-    public static bool EnableConsoleListener { get; set; } = true;
-
-    static GeneralTracer()
+    /// <remarks>
+    /// Turning this off removes the console listener this library owns — the static constructor
+    /// installs it before the switch can run, so only the setter can honor a later change.
+    /// Setting it back re-installs the listener when no sink has taken over the output.
+    /// </remarks>
+    public static bool EnableConsoleListener
     {
-        // NOTE: intentionally NOT calling Trace.Listeners.Clear() — that erased the host
-        // application's own listeners and made the library incompatible with any host that
-        // configures System.Diagnostics tracing itself. Only our own listeners are managed.
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        get { lock (_lockObj) { return _enableConsoleListener; } }
+        set
         {
-            Trace.Listeners.Add(new WindowsOutputDebugListener { Name = ListenerOwnerTag + ".DebugOutput" });
+            lock (_lockObj)
+            {
+                _enableConsoleListener = value;
+                var console = FindOwnedListener(ListenerOwnerTag + ".Console");
+                if (!value && console != null)
+                {
+                    Trace.Listeners.Remove(console);
+                    console.Dispose();
+                }
+                else if (value && console == null && _sinks.Length == 0)
+                {
+                    Trace.Listeners.Add(new TextWriterTraceListener(Console.Out) { Name = ListenerOwnerTag + ".Console" });
+                }
+            }
         }
-
-        if (EnableConsoleListener)
-        {
-            Trace.Listeners.Add(new TextWriterTraceListener(Console.Out) { Name = ListenerOwnerTag + ".Console" });
-        }
-
-        InitializeFileListener();
-
-        if (Debugger.IsAttached)
-            Trace.Listeners.Add(new DefaultTraceListener { Name = ListenerOwnerTag + ".Debugger" });
-
-        Trace.AutoFlush = true;
-        _isTracingEnabled = true;
     }
+
+    private static bool _enableConsoleListener = true;
+
+    /// <summary>
+    /// The library-owned listener with the given name, or null.
+    /// </summary>
+    private static TraceListener? FindOwnedListener(string name)
+    {
+        foreach (TraceListener listener in Trace.Listeners)
+        {
+            if (listener.Name == name)
+            {
+                return listener;
+            }
+        }
+        return null;
+    }
+
+        static GeneralTracer()
+        {
+            // NOTE: intentionally NOT calling Trace.Listeners.Clear() — that erased the host
+            // application's own listeners and made the library incompatible with any host that
+            // configures System.Diagnostics tracing itself. Only our own listeners are managed.
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                Trace.Listeners.Add(new WindowsOutputDebugListener { Name = ListenerOwnerTag + ".DebugOutput" });
+            }
+
+            // File logging is set up lazily (InitializeFileListener from the first trace
+            // message): a host that turns EnableFileLogging off before its first call must not
+            // need a writable Logs directory at startup.
+
+            if (Debugger.IsAttached)
+                Trace.Listeners.Add(new DefaultTraceListener { Name = ListenerOwnerTag + ".Debugger" });
+
+            Trace.AutoFlush = true;
+            _isTracingEnabled = true;
+        }
 
     /// <summary>
     /// Route all trace output to the given <see cref="ILoggerFactory"/> (e.g. from the host's
@@ -104,19 +170,22 @@ public static class GeneralTracer
 
     /// <summary>
     /// Restore the default Trace-based listeners (after a previous <see cref="Configure"/> call).
+    /// Listeners this library already owns are removed first, so repeated resets do not stack
+    /// up and duplicate every message.
     /// </summary>
     public static void ResetToDefaultListeners()
     {
         lock (_lockObj)
         {
             _sinks = Array.Empty<ITraceSink>();
+            RemoveOwnedListeners();
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
                 Trace.Listeners.Add(new WindowsOutputDebugListener { Name = ListenerOwnerTag + ".DebugOutput" });
             }
 
-            if (EnableConsoleListener)
+            if (_enableConsoleListener)
             {
                 Trace.Listeners.Add(new TextWriterTraceListener(Console.Out) { Name = ListenerOwnerTag + ".Console" });
             }
@@ -174,14 +243,21 @@ public static class GeneralTracer
     {
         for (var i = Trace.Listeners.Count - 1; i >= 0; i--)
         {
-            if (Trace.Listeners[i] is TraceListener listener &&
-                listener.Name != null &&
-                listener.Name.StartsWith(ListenerOwnerTag, StringComparison.Ordinal))
+            if (IsOwned(Trace.Listeners[i]))
             {
-                Trace.Listeners.Remove(listener);
+                Trace.Listeners.RemoveAt(i);
             }
         }
     }
+
+    /// <summary>
+    /// Whether a listener is one this library installed (its name carries the owner tag, or it
+    /// is the current log-file listener, whose name can be edited by a host).
+    /// </summary>
+    private static bool IsOwned(TraceListener? listener) =>
+        listener != null &&
+        (ReferenceEquals(listener, _fileListener) ||
+         (listener.Name != null && listener.Name.StartsWith(ListenerOwnerTag, StringComparison.Ordinal)));
 
     private static void InitializeFileListener()
     {
@@ -242,9 +318,14 @@ public static class GeneralTracer
             _isTracingEnabled = enabled;
             if (_sinks.Length == 0)
             {
+                // Only the listeners this library owns get their filter switched; a filter on
+                // the host's own listener would mute — or unmute — the host's trace output.
                 foreach (TraceListener listener in Trace.Listeners)
                 {
-                    listener.Filter = enabled ? null : new EventTypeFilter(SourceLevels.Off);
+                    if (IsOwned(listener))
+                    {
+                        listener.Filter = enabled ? null : new EventTypeFilter(SourceLevels.Off);
+                    }
                 }
             }
         }
@@ -306,7 +387,8 @@ public static class GeneralTracer
 
         if (EnableFileLogging)
         {
-            // Ensure a file listener exists for today before writing (date rotation).
+            // Ensure a file listener exists for today before writing (date rotation). The
+            // first message pays for the setup, so an opt-out before it never touches disk.
             InitializeFileListener();
         }
 
@@ -316,6 +398,25 @@ public static class GeneralTracer
         }
 
         Trace.WriteLine(fullMessage);
+    }
+
+    /// <summary>
+    /// Flushes and closes the log file when file logging is on, so a test or host that disables
+    /// it can delete the directory afterwards; off — there is no file to close.
+    /// </summary>
+    public static void FlushLogFile()
+    {
+        lock (_lockObj)
+        {
+            if (_fileListener == null)
+                return;
+
+            _fileListener.Flush();
+            _fileListener.Close();
+            _fileListener.Dispose();
+            _fileListener = null;
+            _currentLogDate = null;
+        }
     }
 
     private static string GetLevelName(TraceLevel level) => level switch

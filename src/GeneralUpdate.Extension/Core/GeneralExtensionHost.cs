@@ -1740,26 +1740,10 @@ public class GeneralExtensionHost : IExtensionHost, IDisposable
 
     /// <summary>
     /// Sanitize a string to be safe for use as a directory name.
-    /// Mirrors ExtensionCatalog.SanitizeDirectoryName.
+    /// Shared with <see cref="Catalog.ExtensionCatalog"/> through <see cref="SafeNames"/>, so the
+    /// host and the catalog always agree on an extension's directory.
     /// </summary>
-    internal static string SanitizeName(string name)
-    {
-        if (string.IsNullOrEmpty(name))
-        {
-            return "unknown";
-        }
-
-        var invalidChars = Path.GetInvalidFileNameChars();
-        var sanitized = string.Join("_", name.Split(invalidChars, StringSplitOptions.RemoveEmptyEntries));
-
-        // Defense in depth: relative-path components must never survive sanitization.
-        if (sanitized == "." || sanitized == "..")
-        {
-            return "unknown";
-        }
-
-        return string.IsNullOrEmpty(sanitized) ? "unknown" : sanitized;
-    }
+    internal static string SanitizeName(string name) => SafeNames.DirectoryName(name);
 
     /// <summary>
     /// Sanitizes a server-provided file extension (e.g. ".zip"). Empty/missing values default

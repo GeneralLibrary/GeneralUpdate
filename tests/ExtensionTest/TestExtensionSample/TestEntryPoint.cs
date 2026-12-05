@@ -11,6 +11,15 @@ public sealed class TestEntryPoint : IExtensionEntryPoint
 {
     public static int ActivateCount { get; private set; }
 
+    public TestEntryPoint()
+    {
+        // Deployment test hook: an entry-point constructor that throws must fail the load.
+        if (Environment.GetEnvironmentVariable("TESTEXTENSIONSAMPLE_THROW_IN_CTOR") == "1")
+        {
+            throw new InvalidOperationException("simulated: this extension cannot start (missing license)");
+        }
+    }
+
     public Task OnActivateAsync(IServiceProvider? services = null)
     {
         ActivateCount++;

@@ -102,38 +102,17 @@ public class ExtensionCatalog : IExtensionCatalog
     {
         try
         {
-            var manifestPath = Path.Combine(extensionDir, ManifestFileName);
-
-            if (File.Exists(manifestPath))
+            if (_sideBySideVersions && TryLoadSideBySideManifest(extensionDir))
             {
-                AddFromManifestFile(extensionDir, manifestPath);
                 return;
             }
 
-            if (_sideBySideVersions)
+            // Legacy layout {name}/manifest.json — for a side-by-side catalog the fallback for
+            // an extension that has no version directory yet.
+            var manifestPath = Path.Combine(extensionDir, ManifestFileName);
+            if (File.Exists(manifestPath))
             {
-                var activeVersion = TryReadActiveVersion(extensionDir);
-                if (!string.IsNullOrEmpty(activeVersion))
-                {
-                    var versionManifest = Path.Combine(extensionDir, activeVersion, ManifestFileName);
-                    if (File.Exists(versionManifest))
-                    {
-                        AddFromManifestFile(extensionDir, versionManifest);
-                        return;
-                    }
-                }
-
-                // No (valid) pointer — fall back to the highest version directory with a manifest.
-                var best = Directory.GetDirectories(extensionDir)
-                    .Select(d => new { Dir = d, Manifest = Path.Combine(d, ManifestFileName) })
-                    .Where(x => File.Exists(x.Manifest))
-                    .OrderByDescending(x => Semver.TryParse(Path.GetFileName(x.Dir), out var v) ? v.ToString() : Path.GetFileName(x.Dir), SemverComparer.Instance)
-                    .FirstOrDefault();
-
-                if (best != null)
-                {
-                    AddFromManifestFile(extensionDir, best.Manifest);
-                }
+                AddFromManifestFile(extensionDir, manifestPath);
             }
         }
         catch (Exception ex)
@@ -141,6 +120,47 @@ public class ExtensionCatalog : IExtensionCatalog
             // One unreadable manifest must not abort loading the rest of the catalog.
             GeneralTracer.Warn($"ExtensionCatalog: skipping unreadable extension directory '{extensionDir}'. {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Loads the side-by-side layout of an extension: the version its .active pointer selects,
+    /// or else the highest version directory that has a manifest. The pointer is consulted
+    /// first on purpose — a legacy root manifest may still sit next to newer version
+    /// directories and must not win over the version that was actually selected.
+    /// </summary>
+    private bool TryLoadSideBySideManifest(string extensionDir)
+    {
+        var pointer = TryReadActiveVersion(extensionDir);
+        if (pointer.Length > 0)
+        {
+            // The pointer is text from disk: it names a version directory like any other and
+            // gets the same sanitizing, so it cannot lead outside the extension's directory.
+            var versionManifest = Path.Combine(extensionDir, SafeNames.DirectoryName(pointer), ManifestFileName);
+            if (File.Exists(versionManifest))
+            {
+                AddFromManifestFile(extensionDir, versionManifest);
+                return true;
+            }
+
+            GeneralTracer.Warn(
+                $"ExtensionCatalog: the active version of '{Path.GetFileName(extensionDir)}' has no manifest; " +
+                "falling back to the highest installed version.");
+        }
+
+        // No (usable) pointer — fall back to the highest version directory with a manifest.
+        var best = Directory.GetDirectories(extensionDir)
+            .Select(d => new { Dir = d, Manifest = Path.Combine(d, ManifestFileName) })
+            .Where(x => File.Exists(x.Manifest))
+            .OrderByDescending(x => Semver.TryParse(Path.GetFileName(x.Dir), out var v) ? v.ToString() : Path.GetFileName(x.Dir), SemverComparer.Instance)
+            .FirstOrDefault();
+
+        if (best == null)
+        {
+            return false;
+        }
+
+        AddFromManifestFile(extensionDir, best.Manifest);
+        return true;
     }
 
     private void AddFromManifestFile(string extensionDir, string manifestPath)
@@ -215,7 +235,7 @@ public class ExtensionCatalog : IExtensionCatalog
         lock (_lock)
         {
             _installedExtensions[extension.Id] = extension;
-            SaveCatalog();
+            SaveExtension(extension);
         }
     }
 
@@ -250,61 +270,58 @@ public class ExtensionCatalog : IExtensionCatalog
         }
     }
 
-    private void SaveCatalog()
+    /// <summary>
+    /// Writes one extension's manifest — and in a side-by-side layout its active-version pointer
+    /// — under the cross-process lock. Only this extension is written: the in-memory catalog is
+    /// a snapshot, and rewriting every entry of it would push versions that other processes have
+    /// meanwhile replaced back onto disk.
+    /// </summary>
+    private void SaveExtension(ExtensionMetadata extension)
     {
         try
         {
             using (Concurrency.FileLock.Acquire(_crossProcessLockPath, _crossProcessLockTimeout))
             {
-            // Ensure the catalog directory exists
-            if (!Directory.Exists(_catalogPath))
-            {
-                Directory.CreateDirectory(_catalogPath);
-            }
+                if (!Directory.Exists(_catalogPath))
+                {
+                    Directory.CreateDirectory(_catalogPath);
+                }
 
-            // Save each extension using atomic write (temp file -> rename)
-            foreach (var extension in _installedExtensions.Values)
-            {
                 var extensionDir = GetExtensionDirectory(extension);
-                var extensionRootDir = Path.Combine(_catalogPath, GetExtensionRootDirectoryName(extension));
-
                 if (!Directory.Exists(extensionDir))
                 {
                     Directory.CreateDirectory(extensionDir);
                 }
 
-                var manifestPath = Path.Combine(extensionDir, ManifestFileName);
-                var tempPath = manifestPath + ".tmp";
-                var json = JsonConvert.SerializeObject(extension, Formatting.Indented);
-
-                // Atomic write: write to temp file, then replace the real file
-                // netstandard2.0 File.Move doesn't support overwrite, so delete first
-                File.WriteAllText(tempPath, json);
-                if (File.Exists(manifestPath))
-                {
-                    File.Delete(manifestPath);
-                }
-                File.Move(tempPath, manifestPath);
+                WriteAtomically(Path.Combine(extensionDir, ManifestFileName), JsonConvert.SerializeObject(extension, Formatting.Indented));
 
                 // Maintain the active-version pointer for side-by-side layouts
                 if (_sideBySideVersions)
                 {
-                    var pointerPath = Path.Combine(extensionRootDir, ActiveVersionFileName);
-                    var pointerTmp = pointerPath + ".tmp";
-                    File.WriteAllText(pointerTmp, extension.Version ?? string.Empty);
-                    if (File.Exists(pointerPath))
-                    {
-                        File.Delete(pointerPath);
-                    }
-                    File.Move(pointerTmp, pointerPath);
+                    var pointerPath = Path.Combine(_catalogPath, GetExtensionRootDirectoryName(extension), ActiveVersionFileName);
+                    WriteAtomically(pointerPath, extension.Version ?? string.Empty);
                 }
-            }
             }
         }
         catch (Exception ex)
         {
             throw new InvalidOperationException($"Failed to save extensions catalog: {ex.Message}", ex);
         }
+    }
+
+    /// <summary>
+    /// Atomic write: write to a temp file, then replace the real one
+    /// (netstandard2.0 File.Move doesn't support overwrite, so delete first).
+    /// </summary>
+    private static void WriteAtomically(string path, string content)
+    {
+        var tempPath = path + ".tmp";
+        File.WriteAllText(tempPath, content);
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+        File.Move(tempPath, path);
     }
 
     /// <summary>
@@ -317,18 +334,19 @@ public class ExtensionCatalog : IExtensionCatalog
         var version = extension.Version;
         if (_sideBySideVersions && !string.IsNullOrWhiteSpace(version))
         {
-            return Path.Combine(_catalogPath, rootName, SanitizeDirectoryName(version!));
+            return Path.Combine(_catalogPath, rootName, SafeNames.DirectoryName(version));
         }
         return Path.Combine(_catalogPath, rootName);
     }
 
     /// <summary>
     /// Top-level directory name for an extension (sanitized name, or the ID when the name is unset).
+    /// The same sanitizer as the host's, so the catalog addresses the directory the host installed to.
     /// </summary>
     private string GetExtensionRootDirectoryName(ExtensionMetadata extension)
     {
         var baseName = !string.IsNullOrEmpty(extension.Name) ? extension.Name : extension.Id;
-        return SanitizeDirectoryName(baseName ?? "unknown");
+        return SafeNames.DirectoryName(baseName ?? "unknown");
     }
 
     /// <summary>
@@ -347,23 +365,5 @@ public class ExtensionCatalog : IExtensionCatalog
         {
             // Best-effort cleanup; non-critical
         }
-    }
-
-    /// <summary>
-    /// Sanitize a string to be safe for use as a directory name
-    /// </summary>
-    private string SanitizeDirectoryName(string name)
-    {
-        if (string.IsNullOrEmpty(name))
-        {
-            return "unknown";
-        }
-
-        // Remove or replace invalid filesystem characters
-        var invalidChars = Path.GetInvalidFileNameChars();
-        var sanitized = string.Join("_", name.Split(invalidChars, StringSplitOptions.RemoveEmptyEntries));
-
-        // Ensure the name is not empty after sanitization
-        return string.IsNullOrEmpty(sanitized) ? "unknown" : sanitized;
     }
 }

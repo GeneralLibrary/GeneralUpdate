@@ -191,10 +191,18 @@ public class Net48SmokeTests : IDisposable
             Assert.Equal(first, (byte)fs.ReadByte());
         }
 
-        // CheckForUpdates against a real HTTP query endpoint (no installed copy yet → no updates;
-        // this validates the query transport path on the framework stack).
+        // CheckForUpdates against a real HTTP query endpoint; this validates the query
+        // transport path on the framework stack. CheckForUpdates compares per installed
+        // extension, so "fw-id" is registered as installed at 0.9.0 first: the server's 1.0.0
+        // then comes back as the update entry, proving the query transport returned the item
+        // (an empty result cannot mean "the query returned an error with no body").
+        host.ExtensionCatalog.AddOrUpdateInstalledExtension(
+            new ExtensionMetadata { Id = "fw-id", Name = "fw-ext", Version = "0.9.0" });
         var updates = await host.CheckForUpdatesAsync();
-        Assert.Empty(updates);
+        Assert.Single(updates);
+        Assert.Equal("fw-id", updates[0].ExtensionId);
+        Assert.Equal("1.0.0", updates[0].AvailableVersion);
+        Assert.Equal("0.9.0", updates[0].InstalledVersion);
     }
 
     /// <summary>

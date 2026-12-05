@@ -1,4 +1,4 @@
-using GeneralUpdate.Extension.Utilities;
+﻿using GeneralUpdate.Extension.Utilities;
 
 namespace ExtensionTest;
 
@@ -35,7 +35,6 @@ public class VersionRangeTests
     [InlineData("   ")]
     [InlineData("@1.2.3")]
     [InlineData("dep@not-a-version")]
-    [InlineData("dep@>=1.0.0 <=0.5.0")] // inverted interval
     public void TryParse_非法输入_返回False(string input)
     {
         var ok = DependencyRef.TryParse(input, out var reference);
@@ -114,4 +113,69 @@ public class VersionRangeTests
     }
 
     #endregion
+
+
+    [Theory]
+    [InlineData("dep@>=1.0.0 <=0.5.0")] // inverted interval: syntactically valid, empty range
+    public void TryParse_倒置区间_语法有效但为空(string input)
+    {
+        // An inverted range is a parseable, empty range — a dependency on it can never be
+        // satisfied, which is what dependency resolution then reports.
+        Assert.True(DependencyRef.TryParse(input, out var reference));
+        Assert.NotNull(reference!.Range);
+        Assert.False(reference.Range.IsSatisfiedBy("0.5.0"));
+        Assert.False(reference.Range.IsSatisfiedBy("1.0.0"));
+    }
+
+    [Theory]
+    [InlineData("1.0.0", ">=2.0.0 1.0.0", false)]      // accumulation used to widen: accepted 1.0.0
+    [InlineData("1.5.0", ">=2.0.0 1.0.0", false)]      // intersection: (2.0.0,∞) ∩ (-∞,1.0.0] is empty
+    [InlineData("2.0.0", ">=2.0.0 1.0.0", false)]      // the lower bound survives
+    [InlineData("1.0.0", "1.0.0 1.0.0", true)]         // two exact comparators agree
+    [InlineData("2.0.0", "^1.2.3 ^1.4.0", false)]      // carets intersect: [1.4.0, 2.0.0)
+    [InlineData("1.5.0", "^1.2.3 ^1.4.0", true)]       // inside the intersection
+    [InlineData("1.3.0", "^1.2.3 ^1.4.0", false)]      // below the narrowed lower bound
+    [InlineData("1.2.5", "~1.2.3 ~1.2.8", false)]      // tildes intersect: [1.2.8, 1.3.0)
+    [InlineData("1.2.8", "~1.2.3 ~1.2.8", true)]       // order does not matter
+    [InlineData("1.9.9", ">=1.0.0 <2.0.0 >=1.5.0", true)]
+    [InlineData("1.4.0", ">=1.0.0 <2.0.0 >=1.5.0", false)]
+    public void TryParse_多个比较器按交集计算(string version, string rangeText, bool expected)
+    {
+        // The review's case: ">=2.0.0 1.0.0" accepted 1.0.0 because a later comparator
+        // widened the accumulated interval instead of intersecting it. Every comparator
+        // narrows now; incompatible ones leave an interval no version can satisfy.
+        Assert.True(VersionRange.TryParse(rangeText, out var range), $"failed to parse '{rangeText}'");
+        Assert.Equal(expected, range!.IsSatisfiedBy(version));
+    }
+
+    [Theory]
+    [InlineData("1.0.0", ">=2.0.0 1.0.0")]                        // disjoint interval — either comparator order
+    [InlineData("1.0.0", "1.0.0 >=2.0.0")]                        // order reversed
+    [InlineData("1.0.0", ">3.0.0 <1.0.0")]
+    [InlineData("1.0.0", "<1.0.0 >3.0.0")]                        // order reversed
+    [InlineData("1.2.0", "^2.0.0 ^1.0.0")]                        // disjoint caret windows
+    [InlineData("1.2.0", "^1.0.0 ^2.0.0")]                        // order reversed
+    [InlineData("1.0.0", "<1.0.0 1.0.0")]                         // an exact match against an excluded bound
+    [InlineData("1.0.0", "1.0.0 <1.0.0")]                         // order reversed
+    [InlineData("1.0.0", "<1.0.0 <=1.0.0 >=1.0.0 >1.0.0")]        // contradictory endpoints
+    public void TryParse_不相容比较器_没有版本能满足(string version, string rangeText)
+    {
+        // An interval whose bounds crossed (or whose single point is excluded) parses
+        // successfully but is empty: no version can ever satisfy it. TryParse returning false —
+        // the old behavior — conflated an empty range with a syntax error.
+        Assert.True(VersionRange.TryParse(rangeText, out var range), $"failed to parse '{rangeText}'");
+        Assert.False(range!.IsSatisfiedBy(version), $"'{version}' must not satisfy '{rangeText}'");
+        Assert.False(range.IsSatisfiedBy("9.9.9"));
+    }
+
+    [Fact]
+    public void TryParse_相容比较器_交集端点正确()
+    {
+        Assert.True(VersionRange.TryParse(">=1.2.0 <2.0.0 >=1.5.0 <=1.9.0", out var range));
+        Assert.False(range!.IsSatisfiedBy("1.2.0"));
+        Assert.True(range.IsSatisfiedBy("1.5.0"));
+        Assert.True(range.IsSatisfiedBy("1.9.0"));
+        Assert.False(range.IsSatisfiedBy("1.9.1"));
+        Assert.Equal(">=1.5.0 <=1.9.0", range.ToString());
+    }
 }

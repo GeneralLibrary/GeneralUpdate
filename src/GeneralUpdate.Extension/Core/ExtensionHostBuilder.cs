@@ -93,8 +93,12 @@ public class ExtensionHostBuilder
             _services.AddSingleton(_options);
 
         if (!_services.Any(sd => sd.ServiceType == typeof(IExtensionHttpClient)))
-            _services.AddSingleton<IExtensionHttpClient>(sp => 
-                new ExtensionHttpClient(_options.ServerUrl, _options.Scheme, _options.Token));
+            _services.AddSingleton<IExtensionHttpClient>(_ =>
+                new ExtensionHttpClient(_options.ServerUrl, _options.Scheme, _options.Token,
+                    timeout: _options.HttpTimeout,
+                    proxy: _options.Proxy,
+                    userAgent: _options.UserAgent,
+                    useSystemProxy: _options.UseSystemProxy));
 
         if (!_services.Any(sd => sd.ServiceType == typeof(IVersionCompatibilityChecker)))
         {

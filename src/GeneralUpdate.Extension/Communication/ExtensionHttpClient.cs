@@ -112,8 +112,8 @@ public class ExtensionHttpClient : IExtensionHttpClient, IDisposable
             var (response, deserialized) = await SendQueryAsync(usePost: UsePostForQuery, query, cancellationToken);
             if (deserialized) return response;
 
-            // GET-with-body is dropped/rejected by many proxies and some server stacks.
-            // Fall back to POST once when the GET path did not yield a parseable response.
+            // GET-with-body is dropped/rejected by many proxies and some server stacks. Fall
+            // back to POST once when the GET path did not yield a parseable response.
             if (!UsePostForQuery && AutoFallbackToPost)
             {
                 (response, deserialized) = await SendQueryAsync(usePost: true, query, cancellationToken);
@@ -124,6 +124,25 @@ public class ExtensionHttpClient : IExtensionHttpClient, IDisposable
         }
         catch (Exception ex)
         {
+            // GET-with-body can be rejected by the client stack or the connection before any
+            // response exists; for such transports the POST path is the working one.
+            if (!UsePostForQuery && AutoFallbackToPost && ex is not OperationCanceledException)
+            {
+                try
+                {
+                    var (response, deserialized) = await SendQueryAsync(usePost: true, query, cancellationToken);
+                    if (deserialized) return response;
+                }
+                catch (Exception postEx)
+                {
+                    return new HttpResponseDTO<PagedResultDTO<ExtensionDTO>>
+                    {
+                        Message = $"Query failed: GET: {ex.Message}; POST: {postEx.Message}",
+                        Code = "QUERY_ERROR"
+                    };
+                }
+            }
+
             return new HttpResponseDTO<PagedResultDTO<ExtensionDTO>>
             {
                 Message = $"Query failed: {ex.Message}",
@@ -272,8 +291,25 @@ public class ExtensionHttpClient : IExtensionHttpClient, IDisposable
 
                 if (isPartial && resumed)
                 {
-                    // Proper resume: server honored the Range.
-                    offset = new FileInfo(savePath).Length;
+                    // A 206 alone does not establish that the body starts where the file ends:
+                    // verify the range the server actually sent before appending anything.
+                    var rangeStart = GetRangeStart(response);
+                    var expectedStart = new FileInfo(savePath).Length;
+                    if (rangeStart.HasValue && rangeStart.Value != expectedStart)
+                    {
+                        // The server sent a different window (e.g. bytes 0-7/8 for a 3-byte
+                        // file): appending would corrupt the file, so restart from scratch.
+                        GeneralTracer.Warn(
+                            $"ExtensionHttpClient: the server answered a range starting at {rangeStart.Value}, " +
+                            $"but the local file ends at {expectedStart}; restarting the download of '{extensionId}' from scratch.");
+                        response.Dispose();
+                        if (File.Exists(savePath)) File.Delete(savePath);
+                        continue;
+                    }
+
+                    // Proper resume: server honored the Range (or its 206 is unlabelled and the
+                    // body is treated as the remainder, as before).
+                    offset = expectedStart;
                 }
                 else
                 {
@@ -339,6 +375,20 @@ public class ExtensionHttpClient : IExtensionHttpClient, IDisposable
         if (contentRange != null && contentRange.Length.HasValue)
         {
             return contentRange.Length;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Extracts the start offset of the returned range from a Content-Range header
+    /// ("bytes 5-99/1234" → 5); null when the header is absent or unlabelled ("bytes */1234").
+    /// </summary>
+    private static long? GetRangeStart(HttpResponseMessage response)
+    {
+        var contentRange = response.Content?.Headers?.ContentRange;
+        if (contentRange != null)
+        {
+            try { return contentRange.From; } catch { /* a malformed header keeps the old behavior */ }
         }
         return null;
     }

@@ -54,7 +54,12 @@ var handler = new HttpClientHandler();
 if (direct) handler.UseProxy = false;
 using var httpClient = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
 
-using var client = new ExtensionHttpClient(server, scheme, token, httpClient, ownsHttpClient: false);
+using var client = new ExtensionHttpClient(server, scheme, token, httpClient, ownsHttpClient: false)
+{
+    // Check [1] exists to prove the POST contract of this server; the plain GET probe below
+    // covers the legacy transport separately.
+    UsePostForQuery = true
+};
 
 Console.WriteLine($"Server: {server}");
 Console.WriteLine($"Proxy:  {(direct ? "disabled (--direct)" : "system default")}");
@@ -106,6 +111,24 @@ foreach (var id in downloadIds)
     {
         // Stage a 1-byte partial file so the client sends a Range header.
         await File.WriteAllBytesAsync(savePath, new[] { (byte)'P' });
+
+        // Probe the resume contract directly: the client also succeeds when a server ignores
+        // the Range and answers 200, so the raw 206 is what this deployment check verifies.
+        long localLength = 1;
+        var rangeRequest = new HttpRequestMessage(HttpMethod.Get, $"{server.TrimEnd('/')}/Download/{id}");
+        rangeRequest.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(localLength, null);
+        using var rangeResponse = await httpClient.SendAsync(rangeRequest, HttpCompletionOption.ResponseHeadersRead);
+
+        var is206 = rangeResponse.StatusCode == System.Net.HttpStatusCode.PartialContent;
+        var contentRange = rangeResponse.Content.Headers.ContentRange;
+        var startsAtLocalEnd = contentRange?.From == localLength;
+        Report(is206 && startsAtLocalEnd,
+            is206
+                ? (startsAtLocalEnd
+                    ? $"206 PartialContent, Content-Range starts at the local end ({localLength} byte(s)) — resume works"
+                    : $"206 PartialContent but Content-Range starts at {contentRange?.From?.ToString() ?? "n/a"}, expected {localLength} — resume is broken")
+                : $"HTTP {(int)rangeResponse.StatusCode} — the server does not support HTTP Range resume",
+            contentRange?.ToString());
 
         var result = await client.DownloadExtensionWithResultAsync(id, savePath);
         if (!result.Success)

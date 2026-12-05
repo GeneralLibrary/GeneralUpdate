@@ -82,8 +82,7 @@ public class ExtensionHttpClientResumeTests : IDisposable
     public async Task 续传进度百分比_按完整文件大小计算()
     {
         var savePath = PartialFile("ABC");
-        var percentages = new List<int>();
-        var progress = new Progress<int>(p => percentages.Add(p));
+        var progress = new SynchronousProgress();
 
         _handler.Responder = _ => new StubResponse(HttpStatusCode.PartialContent, "DEFGH")
             .WithHeader("Content-Range", "bytes 3-7/8");
@@ -92,8 +91,89 @@ public class ExtensionHttpClientResumeTests : IDisposable
         await client.DownloadExtensionWithResultAsync("ext-1", savePath, progress);
 
         // "DEFGH" (5 of 8 bytes) should push progress past the 37% resume mark up to 100%.
-        Assert.DoesNotContain(percentages, p => p > 100);
-        Assert.Contains(100, percentages);
+        // Progress<T>.Report posts its callbacks asynchronously, so the download awaiting does
+        // not order them; this synchronous probe sees every report in order.
+        Assert.DoesNotContain(progress.Reports, p => p > 100);
+        Assert.Equal(100, progress.Reports[^1]);
+    }
+
+    /// <summary>An IProgress&lt;int&gt; that records synchronously — no race with the awaited download.</summary>
+    private sealed class SynchronousProgress : IProgress<int>
+    {
+        public List<int> Reports { get; } = new();
+        public void Report(int value) => Reports.Add(value);
+    }
+
+    [Fact]
+    public async Task 续传_206的起始偏移与本地不符_删除重下()
+    {
+        // The review's example: a 3-byte local file, and a server answering 206 with
+        // "bytes 0-7/8" — the full body. Appending it would corrupt the file, so the client
+        // must restart instead of accepting the range.
+        var savePath = PartialFile("ABC");
+        var requests = 0;
+        _handler.Responder = request =>
+        {
+            requests++;
+            if (requests == 1)
+            {
+                return new StubResponse(HttpStatusCode.PartialContent, "ABCDEFGH")
+                    .WithHeader("Content-Range", "bytes 0-7/8");
+            }
+            return new StubResponse(HttpStatusCode.OK, "ABCDEFGH");
+        };
+
+        var client = CreateClient();
+        var result = await client.DownloadExtensionWithResultAsync("ext-1", savePath);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal(2, requests);                 // broken-range probe + full restart
+        Assert.Equal("ABCDEFGH", File.ReadAllText(savePath));
+    }
+
+    [Fact]
+    public async Task 续传_206无ContentRange标注_按剩余内容追加()
+    {
+        // A 206 without a usable Content-Range cannot be verified; the previous behavior
+        // (treat the body as the remainder) is kept so such servers still work.
+        var savePath = PartialFile("ABC");
+        _handler.Responder = request =>
+        {
+            Assert.Equal("bytes=3-", request.Headers.Range?.ToString());
+            return new StubResponse(HttpStatusCode.PartialContent, "DEFGH");
+        };
+
+        var client = CreateClient();
+        var result = await client.DownloadExtensionWithResultAsync("ext-1", savePath);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal("ABCDEFGH", File.ReadAllText(savePath));
+    }
+
+    [Fact]
+    public async Task 查询_GET传输失败_回退POST重试()
+    {
+        // A GET-with-body can be rejected by the client stack or the connection before any
+        // response exists; for such transports the POST path is the working one.
+        var calls = 0;
+        _handler.Responder = request =>
+        {
+            calls++;
+            if (request.Method == HttpMethod.Get)
+            {
+                throw new HttpRequestException("the connection was reset before a response arrived");
+            }
+            return new StubResponse(HttpStatusCode.OK,
+                "{\"Code\":\"\",\"Body\":{\"Items\":[{\"Id\":\"b\"}],\"TotalCount\":1}}");
+        };
+
+        var client = CreateClient();
+        var result = await client.QueryExtensionsAsync(new GeneralUpdate.Extension.Common.DTOs.ExtensionQueryDTO());
+
+        Assert.NotNull(result.Body);
+        Assert.Equal(1, result.Body!.TotalCount);
+        Assert.Equal(2, calls);
+        Assert.Equal(HttpMethod.Post, _handler.Requests[1].Method);
     }
 
     [Fact]
