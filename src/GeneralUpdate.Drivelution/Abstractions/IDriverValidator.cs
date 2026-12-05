@@ -25,9 +25,14 @@ public interface IDriverValidator
     /// </summary>
     /// <param name="filePath">文件路径 / File path</param>
     /// <param name="trustedPublishers">信任的发布者列表 / Trusted publishers list</param>
+    /// <param name="trustedThumbprints">信任的证书指纹列表（匹配任一即通过）/ Trusted certificate thumbprints (any match passes)</param>
     /// <param name="cancellationToken">取消令牌 / Cancellation token</param>
     /// <returns>验证是否通过 / Validation result</returns>
-    Task<bool> ValidateSignatureAsync(string filePath, IEnumerable<string> trustedPublishers, CancellationToken cancellationToken = default);
+    Task<bool> ValidateSignatureAsync(
+        string filePath,
+        IEnumerable<string> trustedPublishers,
+        IEnumerable<string>? trustedThumbprints = null,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// 异步验证驱动兼容性

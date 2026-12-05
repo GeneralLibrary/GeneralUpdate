@@ -55,6 +55,30 @@ public class UpdateResult
     public bool RolledBack { get; set; }
 
     /// <summary>
+    /// 更新前已安装的驱动版本（当版本检查发现已安装驱动时记录）
+    /// Previously installed driver version (recorded when an installed driver was found)
+    /// </summary>
+    public string? PreviousVersion { get; set; }
+
+    /// <summary>
+    /// 更新后驱动版本（当前为输入的新版本号）
+    /// Driver version after the update (currently the incoming target version)
+    /// </summary>
+    public string? InstalledVersion { get; set; }
+
+    /// <summary>
+    /// 是否需要重启系统才能完成本次更新
+    /// Whether a system restart is required to complete the update
+    /// </summary>
+    public bool RestartRequired { get; set; }
+
+    /// <summary>
+    /// 本次运行是否为 DryRun（只做检查，不做任何系统变更）
+    /// Whether this run was a dry run (checks only, no system changes)
+    /// </summary>
+    public bool IsDryRun { get; set; }
+
+    /// <summary>
     /// 附加消息
     /// Additional message
     /// </summary>
@@ -75,6 +99,8 @@ public enum UpdateStatus
 {
     /// <summary>未开始 / Not started</summary>
     NotStarted,
+    /// <summary>下载中 / Downloading</summary>
+    Downloading,
     /// <summary>验证中 / Validating</summary>
     Validating,
     /// <summary>备份中 / Backing up</summary>
@@ -88,5 +114,13 @@ public enum UpdateStatus
     /// <summary>失败 / Failed</summary>
     Failed,
     /// <summary>已回滚 / Rolled back</summary>
-    RolledBack
+    RolledBack,
+    /// <summary>已跳过（版本检查判定无需更新）/ Skipped (version check decided no update needed)</summary>
+    Skipped,
+    /// <summary>已取消（用户取消）/ Cancelled by user</summary>
+    Cancelled,
+    /// <summary>需要重启 / Restart required</summary>
+    RestartRequired,
+    /// <summary>演练完成（DryRun）/ Dry run completed</summary>
+    DryRunCompleted
 }

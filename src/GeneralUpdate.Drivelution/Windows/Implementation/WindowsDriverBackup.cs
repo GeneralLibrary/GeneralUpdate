@@ -1,13 +1,15 @@
 using System.Runtime.Versioning;
-using GeneralUpdate.Drivelution;
 using GeneralUpdate.Drivelution.Abstractions;
 using GeneralUpdate.Drivelution.Abstractions.Exceptions;
+using GeneralUpdate.Drivelution.Core.Utilities;
 
 namespace GeneralUpdate.Drivelution.Windows.Implementation;
 
 /// <summary>
-/// Windows驱动备份实现
-/// Windows driver backup implementation
+/// Windows驱动备份实现：备份整个驱动包目录（INF 及其所在目录下的全部文件，含子目录中的 .sys/.cat/.dll 等），
+/// 回滚时由平台回滚逻辑配合 pnputil 重新安装备份包。
+/// Windows driver backup: copies the whole driver package directory (the INF plus every file
+/// and subdirectory next to it); rollback reinstalls the backed-up package via pnputil.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public class WindowsDriverBackup : IDriverBackup
@@ -22,40 +24,32 @@ public class WindowsDriverBackup : IDriverBackup
         string backupPath,
         CancellationToken cancellationToken = default)
     {
-        GeneralTracer.Info($"Backing up driver from {sourcePath} to {backupPath}");
+        GeneralTracer.Info($"Backing up driver package of {sourcePath} to {backupPath}");
 
         try
         {
-            if (!File.Exists(sourcePath))
+            if (!File.Exists(sourcePath) && !Directory.Exists(sourcePath))
             {
-                throw new FileNotFoundException($"Source file not found: {sourcePath}");
+                throw new DriverBackupException($"Failed to backup driver: source not found: {sourcePath}") { CanRetry = false };
             }
 
-            // Ensure backup directory exists
-            var backupDir = Path.GetDirectoryName(backupPath);
-            if (!string.IsNullOrEmpty(backupDir) && !Directory.Exists(backupDir))
-            {
-                Directory.CreateDirectory(backupDir);
-                GeneralTracer.Info($"Created backup directory: {backupDir}");
-            }
+            // An INF on its own cannot reinstall a driver: the package around it is backed up.
+            var packageRoot = DriverBackupFiles.GetPackageRoot(sourcePath);
+            DriverBackupFiles.EnsureBackupIsSeparate(backupPath, packageRoot);
+            Directory.CreateDirectory(backupPath);
 
-            // Add timestamp to backup filename to avoid conflicts
-            var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            var fileName = Path.GetFileNameWithoutExtension(backupPath);
-            var extension = Path.GetExtension(backupPath);
-            var backupPathWithTimestamp = Path.Combine(
-                backupDir ?? string.Empty,
-                $"{fileName}_{timestamp}{extension}");
-
-            // Copy file asynchronously
-            using (var sourceStream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true))
-            using (var destinationStream = new FileStream(backupPathWithTimestamp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
-            {
-                await sourceStream.CopyToAsync(destinationStream, cancellationToken);
-            }
-
-            GeneralTracer.Info($"Driver backup completed successfully: {backupPathWithTimestamp}");
+            var files = await DriverBackupFiles.CopyTreeAsync(packageRoot, backupPath, cancellationToken);
+            GeneralTracer.Info($"Driver backup completed successfully: {backupPath} ({files} file(s))");
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (DriverBackupException)
+        {
+            // Already what callers expect; a configuration error keeps its non-retryable verdict.
+            throw;
         }
         catch (Exception ex)
         {
@@ -74,36 +68,14 @@ public class WindowsDriverBackup : IDriverBackup
 
         try
         {
-            if (!File.Exists(backupPath))
-            {
-                throw new FileNotFoundException($"Backup file not found: {backupPath}");
-            }
-
-            // Ensure target directory exists
-            var targetDir = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(targetDir) && !Directory.Exists(targetDir))
-            {
-                Directory.CreateDirectory(targetDir);
-                GeneralTracer.Info($"Created target directory: {targetDir}");
-            }
-
-            // Backup existing target file if it exists
-            if (File.Exists(targetPath))
-            {
-                var tempBackup = $"{targetPath}.old";
-                File.Move(targetPath, tempBackup, true);
-                GeneralTracer.Info($"Moved existing file to temporary backup: {tempBackup}");
-            }
-
-            // Copy backup file to target location
-            using (var sourceStream = new FileStream(backupPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true))
-            using (var destinationStream = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
-            {
-                await sourceStream.CopyToAsync(destinationStream, cancellationToken);
-            }
+            await DriverBackupFiles.RestoreAsync(backupPath, targetPath, cancellationToken);
 
             GeneralTracer.Info("Driver restore completed successfully");
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -123,17 +95,22 @@ public class WindowsDriverBackup : IDriverBackup
         {
             try
             {
+                if (Directory.Exists(backupPath))
+                {
+                    Directory.Delete(backupPath, recursive: true);
+                    GeneralTracer.Info("Backup deleted successfully");
+                    return true;
+                }
+
                 if (File.Exists(backupPath))
                 {
                     File.Delete(backupPath);
                     GeneralTracer.Info("Backup deleted successfully");
                     return true;
                 }
-                else
-                {
-                    GeneralTracer.Warn($"Backup file not found: {backupPath}");
-                    return false;
-                }
+
+                GeneralTracer.Warn($"Backup not found: {backupPath}");
+                return false;
             }
             catch (Exception ex)
             {

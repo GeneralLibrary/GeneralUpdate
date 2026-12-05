@@ -351,55 +351,99 @@ public class RestartHelperTests
     }
 
     /// <summary>
-    /// Tests that HandleRestartAsync with None mode returns true.
+    /// Tests that HandleRestartAsync with None mode returns true (nothing to do).
     /// </summary>
     [Fact]
     public async Task HandleRestartAsync_WithNoneMode_ReturnsTrue()
     {
         // Act
-        var result = await RestartHelper.HandleRestartAsync(RestartMode.None);
+        var result = await RestartHelper.HandleRestartAsync(RestartMode.None, restartCallback: null);
 
         // Assert
         Assert.True(result);
     }
 
     /// <summary>
-    /// Tests that HandleRestartAsync with Prompt mode returns false (no user interaction in tests).
+    /// Tests that HandleRestartAsync Prompt mode without a prompt callback returns false.
     /// </summary>
     [Fact]
-    public async Task HandleRestartAsync_WithPromptMode_ReturnsFalse()
+    public async Task HandleRestartAsync_WithPromptMode_NoCallback_ReturnsFalse()
     {
         // Act
-        var result = await RestartHelper.HandleRestartAsync(RestartMode.Prompt);
+        var result = await RestartHelper.HandleRestartAsync(RestartMode.Prompt, restartCallback: null);
 
         // Assert
-        Assert.False(result); // Prompt returns false as there's no user interaction
+        Assert.False(result); // No prompt callback configured
     }
 
     /// <summary>
-    /// Tests that PromptUserForRestart displays message and returns false.
+    /// Tests that HandleRestartAsync Prompt mode forwards the message to the prompt callback.
     /// </summary>
     [Fact]
-    public void PromptUserForRestart_DisplaysMessage_ReturnsFalse()
+    public async Task HandleRestartAsync_WithPromptMode_CallbackReceivesMessage()
     {
-        // Act
-        var result = RestartHelper.PromptUserForRestart("Test message");
+        // Arrange
+        string? receivedMessage = null;
+        var result = await RestartHelper.HandleRestartAsync(
+            RestartMode.Prompt,
+            restartCallback: null,
+            promptCallback: message =>
+            {
+                receivedMessage = message;
+                return Task.FromResult(true);
+            },
+            message: "Custom restart message");
 
         // Assert
-        Assert.False(result);
+        Assert.True(result);
+        Assert.Equal("Custom restart message", receivedMessage);
     }
 
     /// <summary>
-    /// Tests that PromptUserForRestart with empty message uses default message.
+    /// Tests that HandleRestartAsync Delayed mode waits for the configured delay then invokes
+    /// the restart callback with the delay seconds.
     /// </summary>
     [Fact]
-    public void PromptUserForRestart_WithEmptyMessage_UsesDefaultMessage()
+    public async Task HandleRestartAsync_WithDelayedMode_InvokesCallbackAfterDelay()
     {
-        // Act
-        var result = RestartHelper.PromptUserForRestart("");
+        // Arrange
+        int? receivedDelay = null;
+        var result = await RestartHelper.HandleRestartAsync(
+            RestartMode.Delayed,
+            restartCallback: (delaySeconds, ct) =>
+            {
+                receivedDelay = delaySeconds;
+                return Task.FromResult(true);
+            },
+            delaySeconds: 1);
 
         // Assert
-        Assert.False(result);
+        Assert.True(result);
+        Assert.Equal(1, receivedDelay);
+    }
+
+    /// <summary>
+    /// Tests that HandleRestartAsync Immediate mode invokes the restart callback with zero delay.
+    /// </summary>
+    [Fact]
+    public async Task HandleRestartAsync_WithImmediateMode_InvokesCallback()
+    {
+        // Arrange
+        var called = false;
+        int? receivedDelay = null;
+        var result = await RestartHelper.HandleRestartAsync(
+            RestartMode.Immediate,
+            restartCallback: (delaySeconds, ct) =>
+            {
+                called = true;
+                receivedDelay = delaySeconds;
+                return Task.FromResult(true);
+            });
+
+        // Assert
+        Assert.True(result);
+        Assert.True(called);
+        Assert.Equal(0, receivedDelay);
     }
 
     /// <summary>

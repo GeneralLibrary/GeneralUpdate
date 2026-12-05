@@ -382,8 +382,10 @@ DriverDesc=""Test Driver""
                 Assert.NotEmpty(driver.FilePath);
                 Assert.NotNull(driver.Version);
                 Assert.NotEmpty(driver.Version);
-                Assert.NotNull(driver.Hash);
-                Assert.NotEmpty(driver.Hash);
+                // Self-computed hashes are diagnostics only — DriverInfo.Hash must stay empty
+                // so the pipeline never validates a file against itself.
+                Assert.True(string.IsNullOrEmpty(driver.Hash));
+                Assert.True(driver.Metadata.ContainsKey("ComputedSHA256"));
             }
         }
         finally

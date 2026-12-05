@@ -16,7 +16,7 @@ namespace GeneralUpdate.Drivelution;
 /// // Simple usage - automatic platform detection
 /// var updater = GeneralDrivelution.Create();
 /// var result = await updater.UpdateAsync(driverInfo, strategy);
-/// 
+///
 /// // With configuration
 /// var options = new DrivelutionOptions { };
 /// var updater = GeneralDrivelution.Create(options);
@@ -117,6 +117,51 @@ public static class GeneralDrivelution
     }
 
     /// <summary>
+    /// Gets the drivers currently installed on this system.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Installed driver list</returns>
+    public static async Task<List<InstalledDriverInfo>> GetInstalledDriversAsync(
+        CancellationToken cancellationToken = default)
+    {
+        GeneralTracer.Info("GeneralDrivelution.GetInstalledDriversAsync: enumerating installed drivers.");
+        var updater = Create();
+        var drivers = await updater.GetInstalledDriversAsync(cancellationToken);
+        GeneralTracer.Info($"GeneralDrivelution.GetInstalledDriversAsync: found {drivers.Count} installed driver(s)");
+        return drivers ?? new List<InstalledDriverInfo>();
+    }
+
+    /// <summary>
+    /// Lists backups under a backup root (manifest-backed ones only).
+    /// </summary>
+    /// <param name="backupRoot">Backup root (null = configured default)</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Backup manifests, newest first</returns>
+    public static async Task<List<BackupManifest>> ListBackupsAsync(
+        string? backupRoot = null,
+        CancellationToken cancellationToken = default)
+    {
+        var updater = Create();
+        return await updater.ListBackupsAsync(backupRoot, cancellationToken);
+    }
+
+    /// <summary>
+    /// Purges old manifest-backed backups, keeping the most recent ones.
+    /// </summary>
+    /// <param name="backupRoot">Backup root (null = configured default)</param>
+    /// <param name="keep">Backups to keep (null = configured default)</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Number of deleted backups</returns>
+    public static async Task<int> PurgeBackupsAsync(
+        string? backupRoot = null,
+        int? keep = null,
+        CancellationToken cancellationToken = default)
+    {
+        var updater = Create();
+        return await updater.PurgeBackupsAsync(backupRoot, keep, cancellationToken);
+    }
+
+    /// <summary>
     /// Reads driver information from local directory
     /// </summary>
     /// <param name="directoryPath">Directory path</param>
@@ -140,7 +185,7 @@ public static class GeneralDrivelution
     /// </summary>
     /// <param name="drivers">Drivers to update</param>
     /// <param name="strategy">Update strategy</param>
-    /// <param name="mode">Execution mode (Sequential or Parallel)</param>
+    /// <param name="mode">Execution mode (Sequential or Parallel; concurrency capped by UpdateStrategy.MaxDegreeOfParallelism)</param>
     /// <param name="progress">Optional progress reporter</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>Aggregated batch result</returns>
