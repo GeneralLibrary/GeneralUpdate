@@ -1,3 +1,5 @@
+using System;
+
 namespace GeneralUpdate.Core.Configuration
 {
     /// <summary>
@@ -143,5 +145,50 @@ namespace GeneralUpdate.Core.Configuration
         /// </summary>
         public static Format FromExtension(string? extension, Format fallback = Format.Zip)
             => TryFromExtension(extension, out var format) ? format : fallback;
+
+        /// <summary>
+        /// Brings a package name into the canonical form used by every stage that addresses a
+        /// package file — download target, hash verification, extraction and cleanup: the archive
+        /// extensions it ends with are removed and exactly the extension of <paramref name="format"/>
+        /// is appended. A package named "release.tar" that is shipped as ZIP is therefore
+        /// "release.zip" for all stages alike, never "release.tar.zip" for some of them.
+        /// </summary>
+        /// <param name="name">Package name or file name, with or without archive extensions.</param>
+        /// <param name="format">The format the package is actually packaged in.</param>
+        /// <returns>The name carrying exactly the extension of <paramref name="format"/>.</returns>
+        public static string NormalizeArchiveFileName(string? name, Format format)
+        {
+            var extension = format.ToExtension();
+            var current = (name ?? string.Empty).TrimEnd();
+            for (int guard = 0; guard < All.Length; guard++)
+            {
+                var stripped = StripOneArchiveExtension(current);
+                if (stripped.Length == current.Length)
+                    break;
+                current = stripped;
+            }
+
+            return current.Length == 0 ? extension : current + extension;
+        }
+
+        private static string StripOneArchiveExtension(string name)
+        {
+            // Compound extensions first, so that "a.tar.gz" loses ".tar.gz" and not just ".gz".
+            foreach (var candidate in All)
+            {
+                var extension = candidate.ToExtension();
+                if (name.Length >= extension.Length && name.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+                    return name.Substring(0, name.Length - extension.Length);
+            }
+
+            return name;
+        }
+
+        /// <summary>Every <see cref="Format"/>, compound extensions before the ones they end with.</summary>
+        private static readonly Format[] All =
+        {
+            Format.TarGz, Format.TarBz2, Format.Zip, Format.SevenZip, Format.Rar, Format.Tar, Format.GZip,
+            Format.BZip2, Format.Xz, Format.Zstd, Format.Lz4, Format.Brotli, Format.Cpio, Format.Iso, Format.Cab
+        };
     }
 }

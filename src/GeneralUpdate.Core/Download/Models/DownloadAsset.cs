@@ -26,7 +26,8 @@ public record DownloadAsset(
     string? AuthToken = null,
     string? Format = null,
     string? Password = null,
-    object? VersionContext = null
+    object? VersionContext = null,
+    bool IsPasswordPlaintext = false
 )
 {
     public string? UpdateLog { get; init; }

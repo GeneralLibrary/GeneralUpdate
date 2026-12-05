@@ -103,19 +103,22 @@ public class OssDownloadSource : IDownloadSource
                     throw new InvalidOperationException(
                         $"Oss version '{v.PacketName ?? v.Version}' has no download URL.");
 
-                // Format is authoritative (defaults to ".zip" for older version JSON files);
-                // the file name carries the resolved extension.
-                var formatExtension = FormatExtensions.FromExtension(v.Format, Format.Zip).ToExtension();
-                var packetName = $"{v.PacketName ?? v.Version}{formatExtension}";
+                // Format is authoritative (defaults to ".zip" for older version JSON files); the
+                // file name carries the resolved extension. The password of an OSS version file
+                // is plaintext — the developer packages these archives — which is why the asset
+                // says so: consumers that normally receive server-issued ciphertext must not
+                // try to decrypt it.
+                var format = FormatExtensions.FromExtension(v.Format, Format.Zip);
 
                 return new DownloadAsset(
-                    Name: packetName,
+                    Name: FormatExtensions.NormalizeArchiveFileName(v.PacketName ?? v.Version, format),
                     Url: v.Url,
                     Size: 0,
                     SHA256: v.Hash,
                     Version: v.Version ?? "0.0.0",
-                    Format: formatExtension,
-                    Password: v.Password
+                    Format: format.ToExtension(),
+                    Password: v.Password,
+                    IsPasswordPlaintext: true
                 );
             })
             .ToList()

@@ -242,22 +242,26 @@ namespace GeneralUpdate.Core.Strategy
                         // (it is an independent server package and may differ from the chain's).
                         var fallbackContext = new PipelineContext();
                         var fallbackFormat = FormatExtensions.FromExtension(version.FallbackFullFormat, _configinfo.Format);
-                        var fallbackZipPath = Path.Combine(_configinfo.TempPath,
-                            $"{version.FallbackFullName}{fallbackFormat.ToExtension()}");
-                        fallbackContext.Add("ZipFilePath", fallbackZipPath);
-                        fallbackContext.Add("Hash", version.FallbackFullHash);
-                        fallbackContext.Add("Format", fallbackFormat);
-                        fallbackContext.Add("Encoding", _configinfo.Encoding);
-                        fallbackContext.Add("Password", ResolvePackagePassword(version.FallbackFullPassword, fallbackFormat));
-                        fallbackContext.Add("SourcePath", ResolveTargetPath(version));
-                        fallbackContext.Add("PatchPath", Path.Combine(patchRoot, "fallback"));
-                        fallbackContext.Add("PatchEnabled", false);
-                        fallbackContext.Add("PackageType", (int)PackageType.Full);
-                        fallbackContext.Add("DiffPipeline", DiffPipeline);
-
-                        var fallbackBuilder = BuildPipeline(fallbackContext);
+                        // Building the context and the pipeline is part of the fallback, too: an
+                        // undecryptable fallback password or a malformed entry must fail through
+                        // the handler below (reported, and rolled back when nothing has been
+                        // applied yet) instead of escaping past it.
                         try
                         {
+                            fallbackContext.Add("ZipFilePath", Path.Combine(_configinfo.TempPath,
+                                FormatExtensions.NormalizeArchiveFileName(version.FallbackFullName, fallbackFormat)));
+                            fallbackContext.Add("Hash", version.FallbackFullHash);
+                            fallbackContext.Add("Format", fallbackFormat);
+                            fallbackContext.Add("Encoding", _configinfo.Encoding);
+                            fallbackContext.Add("Password", ResolvePackagePassword(
+                                version.FallbackFullPassword, fallbackFormat, version.IsPasswordPlaintext));
+                            fallbackContext.Add("SourcePath", ResolveTargetPath(version));
+                            fallbackContext.Add("PatchPath", Path.Combine(patchRoot, "fallback"));
+                            fallbackContext.Add("PatchEnabled", false);
+                            fallbackContext.Add("PackageType", (int)PackageType.Full);
+                            fallbackContext.Add("DiffPipeline", DiffPipeline);
+
+                            var fallbackBuilder = BuildPipeline(fallbackContext);
                             await fallbackBuilder.Build();
                             _appliedAnyVersion = true;
                             status = ReportType.Success;
@@ -400,16 +404,19 @@ namespace GeneralUpdate.Core.Strategy
             // (bootstrap Option.Format / IPC CompressFormat) is the fallback for older
             // servers that do not populate VersionEntry.Format.
             var format = FormatExtensions.FromExtension(version.Format, _configinfo.Format);
-            // Common parameters
-            context.Add("ZipFilePath", Path.Combine(_configinfo.TempPath, $"{version.Name}{format.ToExtension()}"));
+            // Common parameters. The package file name goes through the same resolver the
+            // downloader used, so verification and extraction address the file that was saved.
+            context.Add("ZipFilePath", Path.Combine(_configinfo.TempPath,
+                FormatExtensions.NormalizeArchiveFileName(version.Name, format)));
             // Hash middleware
             context.Add("Hash", version.Hash);
             // Zip middleware
             context.Add("Format", format);
             context.Add("Encoding", _configinfo.Encoding);
-            // Encrypted-package password: decrypted from the server-issued ciphertext.
-            // Null when the package is unencrypted or the format has no encryption support.
-            context.Add("Password", ResolvePackagePassword(version.Password, format));
+            // Encrypted-package password: decrypted from the server-issued ciphertext, unless the
+            // source delivered it in plaintext (OSS version files). Null when the package is
+            // unencrypted or the format has no encryption support.
+            context.Add("Password", ResolvePackagePassword(version.Password, format, version.IsPasswordPlaintext));
             // Patch middleware
             // For Upgrade packages, apply to UpdatePath if configured; otherwise fall back to InstallPath
             var sourcePath = ResolveTargetPath(version);
@@ -427,18 +434,18 @@ namespace GeneralUpdate.Core.Strategy
         }
 
         /// <summary>
-        /// Resolves the plaintext archive password for a package. The server issues the
-        /// password AES-256-GCM-encrypted under this client's AppKey-derived key; it is
-        /// decrypted here with the configured <c>AppSecretKey</c>. Password material is
-        /// never traced. Returns null for unencrypted packages, and for formats without
-        /// encrypted-read capability the password is skipped (requirement: 不支持密码的
-        /// 压缩格式可跳过).
+        /// Resolves the plaintext archive password for a package. A server issues the password
+        /// AES-256-GCM-encrypted under this client's AppKey-derived key, and it is decrypted here
+        /// with the configured <c>AppSecretKey</c>; a source that has no share in that exchange
+        /// (an OSS version file, see <see cref="VersionEntry.IsPasswordPlaintext"/>) delivers the
+        /// password as-is and it is used unchanged. Password material is never traced. Returns null
+        /// for unencrypted packages, and for formats without encrypted-read capability the password
+        /// is skipped (requirement: 不支持密码的压缩格式可跳过).
         /// </summary>
-        private string? ResolvePackagePassword(string? encryptedPassword, Format format)
+        private string? ResolvePackagePassword(string? password, Format format, bool isPlaintext)
         {
-            if (string.IsNullOrEmpty(encryptedPassword)) return null;
+            if (string.IsNullOrEmpty(password)) return null;
 
-#if NET8_0_OR_GREATER
             var formatInfo = GeneralZip.GeneralZipFormatRegistry.Default.FindByName(format.ToFormatName())?.Info;
             if (formatInfo != null && !formatInfo.CanReadEncrypted)
             {
@@ -446,9 +453,13 @@ namespace GeneralUpdate.Core.Strategy
                 return null;
             }
 
+            if (isPlaintext)
+                return password;
+
+#if NET8_0_OR_GREATER
             try
             {
-                return Security.PackagePasswordCipher.Decrypt(encryptedPassword, _configinfo.AppSecretKey);
+                return Security.PackagePasswordCipher.Decrypt(password, _configinfo.AppSecretKey);
             }
             catch (Exception ex)
             {
@@ -707,8 +718,8 @@ namespace GeneralUpdate.Core.Strategy
                 return;
             }
 
-            var zipPath = Path.Combine(_configinfo.TempPath,
-                $"{version.Name}{FormatExtensions.FromExtension(version.Format, _configinfo.Format).ToExtension()}");
+            var zipPath = Path.Combine(_configinfo.TempPath, FormatExtensions.NormalizeArchiveFileName(
+                version.Name, FormatExtensions.FromExtension(version.Format, _configinfo.Format)));
             try
             {
                 if (File.Exists(zipPath))

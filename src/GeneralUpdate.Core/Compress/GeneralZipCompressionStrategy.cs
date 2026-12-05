@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using GeneralZip;
@@ -25,21 +26,31 @@ namespace GeneralUpdate.Core.Compress;
 /// <para>
 /// Read-only formats (RAR/ISO/CAB — and any format without the Write capability) cannot
 /// be produced; single-entry codec formats (GZIP/BZIP2/XZ/ZSTD/LZ4/BROTLI) only accept a
-/// single-file source.
+/// single-file source, which is checked before anything on disk is touched.
+/// </para>
+/// <para>
+/// Extraction replaces existing files. Read-only targets are the one case GeneralZip's plain
+/// overwrite does not handle on Windows, so replacements are answered through its
+/// <c>OverwriteQuery</c> event, which clears the read-only attribute of exactly the files that
+/// are about to be replaced — the behavior of the ZipArchive implementation this class replaced.
 /// </para>
 /// <para>
 /// Path-traversal protection ("zip slip") is provided by GeneralZip's entry path resolver
 /// (absolute paths, drive-letter roots and root-crossing ".." segments are rejected, and
 /// reparse points are validated before use).
 /// </para>
-/// <para>
-/// Progress wiring point: GeneralZip exposes <c>ArchiveProgress</c> via <c>GeneralZipReader</c>
-/// events; this strategy intentionally uses the one-shot facade today — a future revision can
-/// switch to <c>GeneralZipReader.Open(path, configure, initialize)</c> to forward progress.
-/// </para>
 /// </remarks>
 public class GeneralZipCompressionStrategy : ICompressionStrategy
 {
+    /// <summary>Path comparison for the source/destination checks: Windows file systems do not distinguish case.</summary>
+    private static readonly StringComparison PathComparison =
+        Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private static readonly HashSet<Format> SingleFileFormats = new()
+    {
+        Format.GZip, Format.BZip2, Format.Xz, Format.Zstd, Format.Lz4, Format.Brotli
+    };
+
     private readonly Format _format;
 
     public GeneralZipCompressionStrategy(Format format)
@@ -48,6 +59,12 @@ public class GeneralZipCompressionStrategy : ICompressionStrategy
     }
 
     /// <inheritdoc />
+    /// <exception cref="ArgumentException">
+    /// Thrown when the destination is the source file itself or lies inside the source directory.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// Thrown for read-only formats, and when a single-entry codec format is given a directory.
+    /// </exception>
     public void Compress(string sourcePath, string destinationPath, bool includeRootDirectory, Encoding? encoding, string? password = null)
     {
         try
@@ -65,6 +82,8 @@ public class GeneralZipCompressionStrategy : ICompressionStrategy
             // Read-only formats cannot be produced (RAR/ISO/CAB and friends).
             if (!formatInfo.CanWrite)
                 throw new NotSupportedException($"Format '{formatName}' is read-only and cannot be used to create update packages.");
+
+            ValidateSourceAndDestination(sourcePath, destinationPath, formatName);
 
             // Replace semantics: the old ZipArchiveMode.Update path merged/replaced into an
             // existing archive; callers always pass a fresh destination, so a plain rewrite
@@ -113,7 +132,7 @@ public class GeneralZipCompressionStrategy : ICompressionStrategy
                 writer.Finish();
             }
         }
-        catch (Exception exception) when (exception is not NotSupportedException and not OperationCanceledException)
+        catch (Exception exception) when (exception is not NotSupportedException and not OperationCanceledException and not ArgumentException)
         {
             GeneralTracer.Error("The Compress method in the GeneralZipCompressionStrategy class throws an exception.", exception);
             throw new Exception($"Failed to compress archive: {exception.Message}", exception);
@@ -155,21 +174,92 @@ public class GeneralZipCompressionStrategy : ICompressionStrategy
                 GeneralTracer.Info($"GeneralZipCompressionStrategy.Decompress: format '{formatInfo.Name}' does not support encryption; ignoring the supplied password.");
             }
 
-            GeneralZipFacade.Extract(archivePath, destinationPath, options =>
+            // The reader form of the facade's Extract, so that each replacement can be answered:
+            // existing files are overwritten (legacy behavior), after clearing a read-only
+            // attribute, which FileMode.Create would otherwise fail on.
+            using (var reader = GeneralZipReader.Open(archivePath, options =>
             {
                 options.EntryNameEncoding = encoding;
                 if (!string.IsNullOrEmpty(effectivePassword))
                     options.Password = effectivePassword;
-            }, new ExtractionOptions
+            }, initialize: reader => reader.OverwriteQuery += (_, query) =>
             {
-                // Match the legacy behavior: existing files are replaced.
-                OverwritePolicy = OverwritePolicy.Overwrite
-            });
+                ClearReadOnlyBeforeOverwrite(query.TargetPath);
+                query.Action = OverwriteAction.Overwrite;
+            }))
+            {
+                reader.ExtractToDirectory(destinationPath, new ExtractionOptions
+                {
+                    OverwritePolicy = OverwritePolicy.Ask
+                });
+            }
         }
-        catch (Exception exception) when (exception is not NotSupportedException and not OperationCanceledException)
+        catch (Exception exception) when (exception is not NotSupportedException and not OperationCanceledException and not ArgumentException)
         {
             GeneralTracer.Error("The Decompress method in the GeneralZipCompressionStrategy class throws an exception.", exception);
             throw new Exception($"Failed to decompress archive: {exception.Message}", exception);
         }
+    }
+
+    /// <summary>
+    /// Rejects the source/destination combinations that would destroy the input or produce a
+    /// self-containing archive, and directories given to a single-entry codec. Runs before the
+    /// destination is deleted, so a rejected call leaves the disk untouched.
+    /// </summary>
+    private void ValidateSourceAndDestination(string sourcePath, string destinationPath, string formatName)
+    {
+        var isFileSource = File.Exists(sourcePath);
+        if (isFileSource && IsSamePath(sourcePath, destinationPath))
+        {
+            throw new ArgumentException(
+                $"The destination '{destinationPath}' is the source file itself; compressing it would delete the only copy of the input.",
+                nameof(destinationPath));
+        }
+
+        if (!isFileSource)
+        {
+            if (IsInsideDirectory(destinationPath, sourcePath))
+            {
+                throw new ArgumentException(
+                    $"The destination '{destinationPath}' lies inside the source directory '{sourcePath}'; the archive would contain itself.",
+                    nameof(destinationPath));
+            }
+
+            // GeneralZip accepts a directory holding a single file for these codecs and silently
+            // drops its path, which is never what a caller asking for an archive meant.
+            if (SingleFileFormats.Contains(_format))
+            {
+                throw new NotSupportedException(
+                    $"Format '{formatName}' stores a single file and cannot archive the directory '{sourcePath}'; pass a file as the source.");
+            }
+        }
+    }
+
+    private static void ClearReadOnlyBeforeOverwrite(string targetPath)
+    {
+        try
+        {
+            if (File.Exists(targetPath))
+                File.SetAttributes(targetPath, FileAttributes.Normal);
+        }
+        catch (Exception ex)
+        {
+            // Let GeneralZip attempt the overwrite and report the real failure.
+            GeneralTracer.Warn($"GeneralZipCompressionStrategy.Decompress: could not clear the attributes of '{targetPath}' before overwriting it. {ex.Message}");
+        }
+    }
+
+    private static string Canonical(string path) =>
+        Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    private static bool IsSamePath(string left, string right) =>
+        string.Equals(Canonical(left), Canonical(right), PathComparison);
+
+    private static bool IsInsideDirectory(string path, string directory)
+    {
+        var candidate = Canonical(path);
+        var root = Canonical(directory);
+        return !IsSamePath(path, directory)
+               && candidate.StartsWith(root + Path.DirectorySeparatorChar, PathComparison);
     }
 }

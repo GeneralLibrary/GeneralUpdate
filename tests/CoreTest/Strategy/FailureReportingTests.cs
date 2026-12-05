@@ -140,6 +140,31 @@ public class FailureReportingTests : IDisposable
         Assert.Equal(FailureCategory.Extract, report.Category);
     }
 
+    [Fact]
+    public async Task FallbackSetupFailure_IsReportedAsFailureOfTheOriginalRecord()
+    {
+        // A fallback package whose password cannot be decrypted fails before its pipeline runs.
+        // That has to end like any other fallback failure — reported for the record whose chain
+        // package failed — instead of escaping between the two handlers.
+        var reporter = new RecordingReporter();
+        var context = NewContext();
+        context.ReportType = 2;
+        context.UpdateVersions = new()
+        {
+            new() { Name = "chain", Version = "2.0.0", RecordId = 506, Hash = "bad",
+                PackageType = (int)PackageType.Chain, FallbackFullName = "full",
+                FallbackFullPassword = "not a ciphertext" }
+        };
+        var platform = new FallbackPlatform { Reporter = reporter };
+        platform.Create(context);
+        await platform.ExecuteAsync();
+        var report = Assert.Single(reporter.Reports);
+        Assert.Equal(506, report.RecordId);
+        Assert.Equal(2, report.Type);
+        Assert.Equal((int)UpdateStatus.Failure, report.Status);
+        Assert.Null(report.Category); // no fallback middleware ran, so no stage is guessed
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

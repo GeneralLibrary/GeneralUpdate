@@ -136,6 +136,15 @@ public class VersionEntry : VersionIdentity
     public string? Password { get; set; }
 
     /// <summary>
+    ///     <c>true</c> when <see cref="Password"/> is the archive password as-is instead of the
+    ///     server-issued ciphertext, and must be used without decryption. Set for OSS version
+    ///     files, whose <c>Password</c> field is plaintext because the developer packages those
+    ///     archives. <c>false</c> (the default) keeps the encrypted contract of the version API.
+    /// </summary>
+    [JsonPropertyName("passwordIsPlaintext")]
+    public bool IsPasswordPlaintext { get; set; }
+
+    /// <summary>
     ///     The size of the update package file in bytes.
     /// </summary>
     [JsonPropertyName("size")]

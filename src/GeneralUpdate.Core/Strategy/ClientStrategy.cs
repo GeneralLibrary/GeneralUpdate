@@ -522,6 +522,9 @@ public class ClientStrategy : IStrategy
             // via the IPC contract (UpdateVersions is a List<VersionEntry>).
             Format = a.VersionContext is VersionEntry sourceEntry ? sourceEntry.Format : a.Format,
             Password = a.VersionContext is VersionEntry passwordEntry ? passwordEntry.Password : a.Password,
+            // An asset whose context is not a VersionEntry comes from another source (e.g. an OSS
+            // version file) and may carry its password in plaintext.
+            IsPasswordPlaintext = !(a.VersionContext is VersionEntry) && a.IsPasswordPlaintext,
             UpdateLog = a.UpdateLog,
             FallbackFullName = a.FallbackFullName,
             FallbackFullUrl = a.FallbackFullUrl,
@@ -712,6 +715,7 @@ public class ClientStrategy : IStrategy
                 Version = a.Version,
                 Format = a.VersionContext is VersionEntry sourceEntry ? sourceEntry.Format : a.Format,
                 Password = a.VersionContext is VersionEntry passwordEntry ? passwordEntry.Password : a.Password,
+                IsPasswordPlaintext = !(a.VersionContext is VersionEntry) && a.IsPasswordPlaintext,
                 AppType = a.AppType ?? (int)AppType.Client,
                 PackageType = a.PackageType,
                 FallbackFullName = a.FallbackFullName,

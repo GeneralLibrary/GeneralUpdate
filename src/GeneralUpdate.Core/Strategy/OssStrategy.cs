@@ -371,12 +371,15 @@ public class OssStrategy : IStrategy
                         if (string.IsNullOrWhiteSpace(v.Url))
                             throw new InvalidOperationException(
                                 $"Oss version '{v.PacketName ?? v.Version}' has no download URL.");
-                        var formatExtension = FormatExtensions.FromExtension(v.Format, Format.Zip).ToExtension();
-                        var zipName = $"{v.PacketName ?? v.Version}{formatExtension}";
+                        var format = FormatExtensions.FromExtension(v.Format, Format.Zip);
+                        var formatExtension = format.ToExtension();
+                        var zipName = FormatExtensions.NormalizeArchiveFileName(v.PacketName ?? v.Version, format);
+                        // OSS version files carry plaintext passwords (the developer packages the archives).
                         return new DownloadAsset(
                             Name: zipName, Url: v.Url, Size: 0,
                             SHA256: v.Hash, Version: v.Version ?? "0.0.0",
-                            Format: formatExtension, Password: v.Password);
+                            Format: formatExtension, Password: v.Password,
+                            IsPasswordPlaintext: true);
                     }).ToList();
             }
 

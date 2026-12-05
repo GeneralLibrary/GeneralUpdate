@@ -325,15 +325,15 @@ public class DefaultDownloadOrchestrator : IDownloadOrchestrator
     /// <returns>The resolved destination file name.</returns>
     private string GetFileName(DownloadAsset asset)
     {
-        var ext = ResolveArchiveExtension(asset);
+        var format = ResolveArchiveFormat(asset);
 
         if (!string.IsNullOrEmpty(asset.Name))
-            return NormalizeToExtension(asset.Name, ext);
+            return Configuration.FormatExtensions.NormalizeArchiveFileName(asset.Name, format);
 
         try
         {
             var name = Path.GetFileName(new Uri(asset.Url).AbsolutePath);
-            if (!string.IsNullOrEmpty(name)) return NormalizeToExtension(name, ext);
+            if (!string.IsNullOrEmpty(name)) return Configuration.FormatExtensions.NormalizeArchiveFileName(name, format);
         }
         catch (Exception ex)
         {
@@ -341,45 +341,15 @@ public class DefaultDownloadOrchestrator : IDownloadOrchestrator
         }
         // asset.Name is empty here — never build the name from it (that produced names
         // like ".{Version}", a hidden file on Unix). Use the version with the proper extension.
-        return $"{asset.Version}{ext}";
+        return $"{asset.Version}{format.ToExtension()}";
     }
 
     /// <summary>
-    /// Resolves the archive extension for an asset: the server-sent per-asset format wins;
+    /// Resolves the archive format for an asset: the server-sent per-asset format wins;
     /// the globally configured format is the fallback.
     /// </summary>
-    private string ResolveArchiveExtension(DownloadAsset asset)
-        => !string.IsNullOrWhiteSpace(asset.Format)
-            && Configuration.FormatExtensions.TryFromExtension(asset.Format, out var assetFormat)
-            ? assetFormat.ToExtension()
-            : _options.Format.ToExtension();
-
-    /// <summary>
-    /// Normalizes a file name to carry exactly the wanted archive extension: a trailing
-    /// known archive extension (compound ones checked first) is replaced, otherwise the
-    /// extension is appended when missing.
-    /// </summary>
-    private static string NormalizeToExtension(string name, string ext)
-    {
-        foreach (var format in KnownFormatsByExtensionLength)
-        {
-            var known = format.ToExtension();
-            if (name.EndsWith(known, StringComparison.OrdinalIgnoreCase))
-                return name.Substring(0, name.Length - known.Length) + ext;
-        }
-
-        return name.EndsWith(ext, StringComparison.OrdinalIgnoreCase) ? name : name + ext;
-    }
-
-    /// <summary>All formats ordered so compound extensions (".tar.gz") are checked before their suffixes (".gz").</summary>
-    private static readonly Configuration.Format[] KnownFormatsByExtensionLength =
-    {
-        Configuration.Format.Zip, Configuration.Format.SevenZip, Configuration.Format.Rar,
-        Configuration.Format.TarGz, Configuration.Format.TarBz2, Configuration.Format.Tar,
-        Configuration.Format.GZip, Configuration.Format.BZip2, Configuration.Format.Xz,
-        Configuration.Format.Zstd, Configuration.Format.Lz4, Configuration.Format.Brotli,
-        Configuration.Format.Cpio, Configuration.Format.Iso, Configuration.Format.Cab
-    };
+    private Configuration.Format ResolveArchiveFormat(DownloadAsset asset)
+        => Configuration.FormatExtensions.FromExtension(asset.Format, _options.Format);
 
     /// <summary>Wraps progress reporting to include the asset name.</summary>
     private sealed class AssetProgressReporter : IProgress<DownloadProgress>
