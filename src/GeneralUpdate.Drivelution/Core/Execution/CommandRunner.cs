@@ -78,23 +78,17 @@ public class CommandRunner : ICommandRunner
             }
             catch (OperationCanceledException)
             {
-                // Distinguish user cancellation from per-command timeout.
-                if (timeoutCts is not null && timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-                {
-                    var seconds = timeout?.TotalSeconds ?? 0;
-                    GeneralTracer.Warn($"CommandRunner: command '{command}' timed out after {seconds:F0}s (process tree killed).");
-                    throw new TimeoutException(
-                        $"Command '{command}' timed out after {seconds:F0} seconds.");
-                }
-
+                // Which token fired decides between the exceptions (see ThrowIfPreempted).
+                ThrowIfPreempted(cancellationToken, timeoutCts, command, timeout);
                 throw;
             }
         }
 
-        // The kill-vs-exit observation is racy: WaitForExitAsync can return normally
-        // for a process that was just killed by cancellation. A cancelled wait always
-        // means "preempted" — surface it as OperationCanceledException deterministically.
-        cancellationToken.ThrowIfCancellationRequested();
+        // How the wait ended says nothing about why: the kill callback above can make
+        // WaitForExitAsync return normally for a process that was just killed, just as it can
+        // make it throw OperationCanceledException. The token states are the reliable signal —
+        // surface the preemption deterministically, caller cancellation first.
+        ThrowIfPreempted(cancellationToken, timeoutCts, command, timeout);
 
         string outText, errText;
         lock (outputLock)
@@ -130,5 +124,32 @@ public class CommandRunner : ICommandRunner
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Throws for a wait that was preempted and returns otherwise: with
+    /// <see cref="OperationCanceledException"/> when the caller cancelled, which takes precedence,
+    /// and with <see cref="TimeoutException"/> when the per-command timeout elapsed (the process
+    /// tree has been killed by then).
+    /// </summary>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <param name="timeoutCts">The timeout's source; null when no timeout applies.</param>
+    /// <param name="command">The command, for the message and the trace.</param>
+    /// <param name="timeout">The per-command timeout, for the message.</param>
+    internal static void ThrowIfPreempted(
+        CancellationToken cancellationToken,
+        CancellationTokenSource? timeoutCts,
+        string command,
+        TimeSpan? timeout)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (timeoutCts is { IsCancellationRequested: true })
+        {
+            var seconds = timeout?.TotalSeconds ?? 0;
+            GeneralTracer.Warn($"CommandRunner: command '{command}' timed out after {seconds:F0}s (process tree killed).");
+            throw new TimeoutException(
+                $"Command '{command}' timed out after {seconds:F0} seconds.");
+        }
     }
 }
