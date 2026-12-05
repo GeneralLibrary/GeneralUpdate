@@ -1,13 +1,14 @@
 using System.Runtime.Versioning;
-using GeneralUpdate.Drivelution;
 using GeneralUpdate.Drivelution.Abstractions;
 using GeneralUpdate.Drivelution.Abstractions.Exceptions;
+using GeneralUpdate.Drivelution.Core.Utilities;
 
 namespace GeneralUpdate.Drivelution.Linux.Implementation;
 
 /// <summary>
-/// Linux驱动备份实现
-/// Linux driver backup implementation
+/// Linux驱动备份实现：备份驱动包（.deb/.rpm 单文件；.ko 及其所在目录下全部文件，含子目录；或 DKMS 源码树）。
+/// Linux driver backup: copies the driver package — a .deb/.rpm file as it is, a kernel module
+/// together with every file and subdirectory next to it, or a DKMS source tree.
 /// </summary>
 [SupportedOSPlatform("linux")]
 public class LinuxDriverBackup : IDriverBackup
@@ -22,34 +23,42 @@ public class LinuxDriverBackup : IDriverBackup
         string backupPath,
         CancellationToken cancellationToken = default)
     {
+        GeneralTracer.Info($"Backing up driver package of {sourcePath} to {backupPath}");
+
         try
         {
-            if (!File.Exists(sourcePath))
+            if (!File.Exists(sourcePath) && !Directory.Exists(sourcePath))
             {
-                throw new FileNotFoundException($"Source file not found: {sourcePath}");
+                throw new DriverBackupException($"Failed to backup driver: source not found: {sourcePath}") { CanRetry = false };
             }
 
-            var backupDir = Path.GetDirectoryName(backupPath);
-            if (!string.IsNullOrEmpty(backupDir) && !Directory.Exists(backupDir))
+            // A .deb/.rpm package installs on its own: it is backed up as the single file it is.
+            var isPackageFile = !Directory.Exists(sourcePath)
+                                && Path.GetExtension(sourcePath).ToLowerInvariant() is ".deb" or ".rpm";
+            if (isPackageFile)
             {
-                Directory.CreateDirectory(backupDir);
+                await DriverBackupFiles.CopyFileAsync(
+                    sourcePath, Path.Combine(backupPath, Path.GetFileName(sourcePath)), cancellationToken);
+                GeneralTracer.Info($"Backup completed: {backupPath} ({Path.GetFileName(sourcePath)})");
+                return true;
             }
 
-            var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            var fileName = Path.GetFileNameWithoutExtension(backupPath);
-            var extension = Path.GetExtension(backupPath);
-            var backupPathWithTimestamp = Path.Combine(
-                backupDir ?? string.Empty,
-                $"{fileName}_{timestamp}{extension}");
-
-            using (var sourceStream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true))
-            using (var destinationStream = new FileStream(backupPathWithTimestamp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
-            {
-                await sourceStream.CopyToAsync(destinationStream, cancellationToken);
-            }
-
-            GeneralTracer.Info($"Backup completed: {backupPathWithTimestamp}");
+            // A kernel module is loaded with the files it ships with, a source tree needs all of
+            // itself: the package around the source is backed up.
+            var packageRoot = DriverBackupFiles.GetPackageRoot(sourcePath);
+            DriverBackupFiles.EnsureBackupIsSeparate(backupPath, packageRoot);
+            var files = await DriverBackupFiles.CopyTreeAsync(packageRoot, backupPath, cancellationToken);
+            GeneralTracer.Info($"Backup completed: {backupPath} ({files} file(s))");
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (DriverBackupException)
+        {
+            // Already what callers expect; a configuration error keeps its non-retryable verdict.
+            throw;
         }
         catch (Exception ex)
         {
@@ -64,32 +73,18 @@ public class LinuxDriverBackup : IDriverBackup
         string targetPath,
         CancellationToken cancellationToken = default)
     {
+        GeneralTracer.Info($"Restoring driver from {backupPath} to {targetPath}");
+
         try
         {
-            if (!File.Exists(backupPath))
-            {
-                throw new FileNotFoundException($"Backup file not found: {backupPath}");
-            }
-
-            var targetDir = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(targetDir) && !Directory.Exists(targetDir))
-            {
-                Directory.CreateDirectory(targetDir);
-            }
-
-            if (File.Exists(targetPath))
-            {
-                File.Move(targetPath, $"{targetPath}.old", true);
-            }
-
-            using (var sourceStream = new FileStream(backupPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true))
-            using (var destinationStream = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
-            {
-                await sourceStream.CopyToAsync(destinationStream, cancellationToken);
-            }
+            await DriverBackupFiles.RestoreAsync(backupPath, targetPath, cancellationToken);
 
             GeneralTracer.Info("Restore completed");
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -107,11 +102,18 @@ public class LinuxDriverBackup : IDriverBackup
         {
             try
             {
+                if (Directory.Exists(backupPath))
+                {
+                    Directory.Delete(backupPath, recursive: true);
+                    return true;
+                }
+
                 if (File.Exists(backupPath))
                 {
                     File.Delete(backupPath);
                     return true;
                 }
+
                 return false;
             }
             catch (Exception ex)

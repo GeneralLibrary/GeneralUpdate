@@ -24,7 +24,8 @@ public class BaseDriverUpdaterTests
         // Default: all validations pass
         _validatorMock.Setup(v => v.ValidateIntegrityAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
-        _validatorMock.Setup(v => v.ValidateSignatureAsync(It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
+        _validatorMock.Setup(v => v.ValidateSignatureAsync(
+                It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<IEnumerable<string>?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
         _validatorMock.Setup(v => v.ValidateCompatibilityAsync(It.IsAny<DriverInfo>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
@@ -55,7 +56,9 @@ public class BaseDriverUpdaterTests
         var strategy = new UpdateStrategy { RequireBackup = false };
 
         var progressItems = new List<UpdateProgress>();
-        var progress = new Progress<UpdateProgress>(p => progressItems.Add(p));
+        // Synchronous recorder — Progress<T> posts to the sync context asynchronously and races
+        // with the assertion below.
+        var progress = new SyncProgressRecorder(progressItems);
 
         await updater.UpdateAsync(driver, strategy, progress);
 
@@ -86,7 +89,7 @@ public class BaseDriverUpdaterTests
         Assert.NotNull(completedResult);
     }
 
-    [Fact(Skip = "Flaky on CI — unrelated to current changes. Runs correctly in local dev.")]
+    [Fact]
     public async Task UpdateAsync_WithTimeout_ReportsTimeout()
     {
         // Set a very short timeout
@@ -208,7 +211,7 @@ public class BaseDriverUpdaterTests
         var drivers = new[] { CreateDriver("drv1", tempFile.Path) };
         var strategy = new UpdateStrategy { RequireBackup = false };
         var progressItems = new List<UpdateProgress>();
-        var progress = new Progress<UpdateProgress>(p => progressItems.Add(p));
+        var progress = new SyncProgressRecorder(progressItems);
 
         await updater.BatchUpdateAsync(drivers, strategy, BatchMode.Sequential, progress);
 
@@ -222,6 +225,18 @@ public class BaseDriverUpdaterTests
         Version = "1.0.0",
         FilePath = filePath
     };
+
+    /// <summary>
+    /// Synchronous IProgress implementation for tests (no sync-context races).
+    /// </summary>
+    private sealed class SyncProgressRecorder : IProgress<UpdateProgress>
+    {
+        private readonly List<UpdateProgress> _items;
+
+        public SyncProgressRecorder(List<UpdateProgress> items) => _items = items;
+
+        public void Report(UpdateProgress value) => _items.Add(value);
+    }
 
     /// <summary>
     /// Minimal concrete subclass for testing BaseDriverUpdater.
@@ -248,8 +263,11 @@ public class BaseDriverUpdaterTests
             _installAction = installAction;
         }
 
-        protected override Task InstallCoreAsync(DriverInfo driverInfo, UpdateStrategy strategy, CancellationToken cancellationToken)
+        protected override Task InstallCoreAsync(PipelineContext context, CancellationToken cancellationToken)
             => _installAction(cancellationToken);
+
+        public override Task<List<InstalledDriverInfo>> GetInstalledDriversAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new List<InstalledDriverInfo>());
     }
 
     /// <summary>

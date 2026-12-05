@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
 
 namespace GeneralUpdate.Drivelution;
 
@@ -82,6 +83,11 @@ public static class GeneralTracer
         WriteTraceMessage(TraceLevel.Off, fullMessage);
     }
 
+    /// <summary>
+    /// Turns the built-in trace listeners (console, log file, debugger output) on or off.
+    /// A logger set through <see cref="SetExternalLogger"/> keeps receiving every message either
+    /// way, which is what an application that only wants that logger relies on.
+    /// </summary>
     public static void SetTracingEnabled(bool enabled)
     {
         lock (_lockObj)
@@ -95,6 +101,30 @@ public static class GeneralTracer
         }
     }
 
+    private static Microsoft.Extensions.Logging.ILogger? _externalLogger;
+
+    private static Microsoft.Extensions.Logging.ILogger? GetExternalLogger()
+    {
+        lock (_lockObj)
+        {
+            return _externalLogger;
+        }
+    }
+
+    /// <summary>
+    /// 桥接到 Microsoft.Extensions.Logging：设置后所有跟踪消息会同时写入该 ILogger
+    /// （内置的 Console/文件监听不受影响，可用 <see cref="SetTracingEnabled"/>（false）关闭）。
+    /// Bridges to Microsoft.Extensions.Logging: once set, all trace messages are also written to
+    /// this ILogger (built-in console/file listeners are unaffected; disable them via SetTracingEnabled(false)).
+    /// </summary>
+    public static void SetExternalLogger(Microsoft.Extensions.Logging.ILogger? logger)
+    {
+        lock (_lockObj)
+        {
+            _externalLogger = logger;
+        }
+    }
+
     public static bool IsTracingEnabled()
     {
         lock (_lockObj)
@@ -105,10 +135,15 @@ public static class GeneralTracer
 
     private static void WriteTraceMessage(TraceLevel level, string message)
     {
-        if(!IsTracingEnabled())
+        // Turning the built-in listeners off is how an application keeps the console and the log
+        // file quiet; the external logger is not one of them and is written to regardless.
+        var traceEnabled = IsTracingEnabled();
+        if (!traceEnabled && GetExternalLogger() is null)
             return;
-        
-        InitializeFileListener();
+
+        if (traceEnabled)
+            InitializeFileListener();
+
         var timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
         var levelName = GetLevelName(level);
         var fullMessage = string.Empty;
@@ -128,7 +163,37 @@ public static class GeneralTracer
             fullMessage = $"[{timestamp}] [{levelName}] : {message}";
         }
 
-        Trace.WriteLine(fullMessage);
+        if (traceEnabled)
+        {
+            Trace.WriteLine(fullMessage);
+        }
+
+        WriteToExternalLogger(level, fullMessage);
+    }
+
+    private static void WriteToExternalLogger(TraceLevel level, string fullMessage)
+    {
+        var logger = GetExternalLogger();
+
+        if (logger is null)
+            return;
+
+        try
+        {
+            logger.Log(level switch
+            {
+                TraceLevel.Verbose => LogLevel.Debug,
+                TraceLevel.Info => LogLevel.Information,
+                TraceLevel.Warning => LogLevel.Warning,
+                TraceLevel.Error => LogLevel.Error,
+                TraceLevel.Off => LogLevel.Critical,
+                _ => LogLevel.Information
+            }, fullMessage);
+        }
+        catch
+        {
+            // Logging must never break the driver update flow.
+        }
     }
 
     private static string GetLevelName(TraceLevel level) => level switch

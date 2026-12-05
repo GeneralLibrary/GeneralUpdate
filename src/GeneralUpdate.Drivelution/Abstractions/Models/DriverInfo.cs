@@ -19,10 +19,22 @@ public class DriverInfo
     public string Version { get; set; } = string.Empty;
 
     /// <summary>
-    /// 驱动文件路径
-    /// Driver file path
+    /// 驱动文件路径（本地路径；为空且设置了 DownloadUrl 时由管道先下载）
+    /// Driver file path (local; when empty with DownloadUrl set, the pipeline downloads first)
     /// </summary>
     public string FilePath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 驱动包下载地址（可选；设置后管道会在安装前先下载）
+    /// Driver package download URL (optional; the pipeline downloads before install when set)
+    /// </summary>
+    public string DownloadUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 镜像下载地址列表（主地址失败时按顺序尝试）
+    /// Mirror download URLs (tried in order when the primary URL fails)
+    /// </summary>
+    public List<string> MirrorUrls { get; set; } = new();
 
     /// <summary>
     /// 适配操作系统

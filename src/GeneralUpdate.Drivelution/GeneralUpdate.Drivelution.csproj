@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <!-- Enable AOT compilation support -->
@@ -15,7 +15,7 @@
     <Authors>JusterZhu</Authors>
     <Company>juster.zhu</Company>
     <Title>GeneralUpdate.Drivelution</Title>
-    <Description>A cross-platform driver update management system with support for Windows, Linux, and macOS. Provides driver backup, validation, version comparison, and automatic rollback capabilities.</Description>
+    <Description>A cross-platform driver update management system with support for Windows and Linux. Provides driver download, backup, validation, installed-driver inventory, version comparison, automatic rollback, and restart orchestration capabilities.</Description>
     <Copyright>Copyright © 2020-2026 JusterZhu. All rights reserved.</Copyright>
     <PackageProjectUrl>https://github.com/GeneralLibrary/GeneralUpdate</PackageProjectUrl>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
@@ -24,8 +24,8 @@
     <PackageIcon>GeneralUpdate.png</PackageIcon>
     <RepositoryUrl>https://github.com/GeneralLibrary/GeneralUpdate</RepositoryUrl>
     <RepositoryType>public</RepositoryType>
-    <PackageTags>driver,update,upgrade,backup,validation,cross-platform,linux,windows,macos</PackageTags>
-    <PackageReleaseNotes>Cross-platform driver update management with backup, validation, and rollback support for Windows, Linux, and macOS platforms.</PackageReleaseNotes>
+    <PackageTags>driver,update,upgrade,backup,validation,cross-platform,linux,windows</PackageTags>
+    <PackageReleaseNotes>Cross-platform driver update management with download, backup, validation, installed-driver inventory, and rollback support for Windows and Linux platforms.</PackageReleaseNotes>
     <PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
   </PropertyGroup>
 
@@ -54,6 +54,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.8" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.8" />
   </ItemGroup>
 
 </Project>

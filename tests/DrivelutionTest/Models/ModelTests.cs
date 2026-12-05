@@ -137,13 +137,13 @@ public class UpdateStrategyTests
         Assert.Equal(UpdateMode.Full, strategy.Mode);
         Assert.False(strategy.ForceUpdate);
         Assert.True(strategy.RequireBackup);
-        Assert.Equal(3, strategy.RetryCount);
-        Assert.Equal(5, strategy.RetryIntervalSeconds);
+        Assert.Equal(0, strategy.RetryCount);          // 0 = defer to DrivelutionOptions
+        Assert.Equal(0, strategy.RetryIntervalSeconds); // 0 = defer to DrivelutionOptions
         Assert.Equal(0, strategy.Priority);
         Assert.Equal(RestartMode.Prompt, strategy.RestartMode);
         Assert.False(strategy.SkipSignatureValidation);
         Assert.False(strategy.SkipHashValidation);
-        Assert.Equal(300, strategy.TimeoutSeconds);
+        Assert.Equal(0, strategy.TimeoutSeconds);       // 0 = defer to DrivelutionOptions
     }
 
     /// <summary>
@@ -321,13 +321,18 @@ public class UpdateResultTests
     {
         // Assert
         Assert.Equal(0, (int)UpdateStatus.NotStarted);
-        Assert.Equal(1, (int)UpdateStatus.Validating);
-        Assert.Equal(2, (int)UpdateStatus.BackingUp);
-        Assert.Equal(3, (int)UpdateStatus.Updating);
-        Assert.Equal(4, (int)UpdateStatus.Verifying);
-        Assert.Equal(5, (int)UpdateStatus.Succeeded);
-        Assert.Equal(6, (int)UpdateStatus.Failed);
-        Assert.Equal(7, (int)UpdateStatus.RolledBack);
+        Assert.Equal(1, (int)UpdateStatus.Downloading);
+        Assert.Equal(2, (int)UpdateStatus.Validating);
+        Assert.Equal(3, (int)UpdateStatus.BackingUp);
+        Assert.Equal(4, (int)UpdateStatus.Updating);
+        Assert.Equal(5, (int)UpdateStatus.Verifying);
+        Assert.Equal(6, (int)UpdateStatus.Succeeded);
+        Assert.Equal(7, (int)UpdateStatus.Failed);
+        Assert.Equal(8, (int)UpdateStatus.RolledBack);
+        Assert.Equal(9, (int)UpdateStatus.Skipped);
+        Assert.Equal(10, (int)UpdateStatus.Cancelled);
+        Assert.Equal(11, (int)UpdateStatus.RestartRequired);
+        Assert.Equal(12, (int)UpdateStatus.DryRunCompleted);
     }
 }
 
