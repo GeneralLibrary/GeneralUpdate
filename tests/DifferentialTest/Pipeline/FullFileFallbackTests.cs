@@ -45,20 +45,22 @@ namespace DifferentialTest.Pipeline
         /// <summary>
         /// Creates: appDir\app.bin (old content), patchDir\app.bin.patch (patch from a DIFFERENT
         /// base — guaranteeing a base-mismatch on apply), fullDir\app.bin (the true new content).
-        /// Returns all paths.
+        /// Returns all paths. <paramref name="root"/> overrides the directory the fixture is built in.
         /// </summary>
-        private (string AppFile, string PatchFile, string FullFile) CreateMismatchedFixture(byte[] oldContent, byte[] driftedBaseContent, byte[] newContent)
+        private (string AppFile, string PatchFile, string FullFile) CreateMismatchedFixture(
+            byte[] oldContent, byte[] driftedBaseContent, byte[] newContent, string? root = null)
         {
-            string appDir = Path.Combine(_testDir, "app");
-            string patchDir = Path.Combine(_testDir, "patch");
-            string fullDir = Path.Combine(_testDir, "full");
+            string rootDir = root ?? _testDir;
+            string appDir = Path.Combine(rootDir, "app");
+            string patchDir = Path.Combine(rootDir, "patch");
+            string fullDir = Path.Combine(rootDir, "full");
             Directory.CreateDirectory(appDir);
             Directory.CreateDirectory(patchDir);
             Directory.CreateDirectory(fullDir);
 
             string appFile = Path.Combine(appDir, "app.bin");
-            string baseFile = Path.Combine(_testDir, "drifted_base.bin");
-            string newFile = Path.Combine(_testDir, "new.bin");
+            string baseFile = Path.Combine(rootDir, "drifted_base.bin");
+            string newFile = Path.Combine(rootDir, "new.bin");
             string patchFile = Path.Combine(patchDir, "app.bin.patch");
             string fullFile = Path.Combine(fullDir, "app.bin");
 
@@ -131,30 +133,41 @@ namespace DifferentialTest.Pipeline
         public async Task DirtyAsync_Fallback_ReceivesRelativePath_WhenInstallPathIsRelative()
         {
             // The relative path handed to the callback is built from a possibly relative install
-            // directory ("./app") on every target framework, netstandard2.0 included.
-            var oldContent = Content(8192, 0x10);
-            var driftedBase = (byte[])oldContent.Clone();
-            driftedBase[64] ^= 0xFF;
-            var newContent = Content(8208, 0x40);
-            // The patch was generated against a drifted base, so applying it hits the base-mismatch fallback.
-            var (appFile, patchFile, fullFile) = CreateMismatchedFixture(oldContent, driftedBase, newContent);
-            string appDir = Path.GetRelativePath(Environment.CurrentDirectory, Path.GetDirectoryName(appFile)!);
-            string patchDir = Path.GetRelativePath(Environment.CurrentDirectory, Path.GetDirectoryName(patchFile)!);
-            Assert.All(new[] { appDir, patchDir }, p => Assert.False(Path.IsPathRooted(p)));
+            // directory ("./app") on every target framework, netstandard2.0 included. The fixture
+            // lives under the current directory: a relative path can only be formed between two
+            // locations on the same volume, and CI runners keep the workspace and the temp
+            // directory on different drives.
+            string root = Path.Combine(Environment.CurrentDirectory, $"FallbackRelative_{Guid.NewGuid():N}");
+            try
+            {
+                var oldContent = Content(8192, 0x10);
+                var driftedBase = (byte[])oldContent.Clone();
+                driftedBase[64] ^= 0xFF;
+                var newContent = Content(8208, 0x40);
+                // The patch was generated against a drifted base, so applying it hits the base-mismatch fallback.
+                var (appFile, patchFile, fullFile) = CreateMismatchedFixture(oldContent, driftedBase, newContent, root);
+                string appDir = Path.GetRelativePath(Environment.CurrentDirectory, Path.GetDirectoryName(appFile)!);
+                string patchDir = Path.GetRelativePath(Environment.CurrentDirectory, Path.GetDirectoryName(patchFile)!);
+                Assert.All(new[] { appDir, patchDir }, p => Assert.False(Path.IsPathRooted(p)));
 
-            string? reportedRelativePath = null;
-            var pipeline = new DiffPipelineBuilder()
-                .WithFullFileFallback((relativePath, _) =>
-                {
-                    reportedRelativePath = relativePath;
-                    return Task.FromResult(fullFile);
-                })
-                .Build();
+                string? reportedRelativePath = null;
+                var pipeline = new DiffPipelineBuilder()
+                    .WithFullFileFallback((relativePath, _) =>
+                    {
+                        reportedRelativePath = relativePath;
+                        return Task.FromResult(fullFile);
+                    })
+                    .Build();
 
-            await pipeline.DirtyAsync(appDir, patchDir);
+                await pipeline.DirtyAsync(appDir, patchDir);
 
-            Assert.Equal("app.bin", reportedRelativePath);
-            Assert.Equal(newContent, File.ReadAllBytes(appFile));
+                Assert.Equal("app.bin", reportedRelativePath);
+                Assert.Equal(newContent, File.ReadAllBytes(appFile));
+            }
+            finally
+            {
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { /* ignore */ }
+            }
         }
 
         [Fact]

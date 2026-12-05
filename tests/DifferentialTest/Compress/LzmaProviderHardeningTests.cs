@@ -84,19 +84,56 @@ namespace DifferentialTest.Compress
         [Fact]
         public void Compress_CancelledWhileCompressing_StopsPromptly()
         {
-            // Incompressible data keeps the encoder (level 9) busy for seconds; progress is
-            // reported about every 4 KB, so the cancellation must surface long before the end.
+            // Incompressible data keeps the encoder (level 9) busy for seconds. The token is
+            // cancelled from inside the output stream as soon as the encoder has produced 4 KB,
+            // i.e. deterministically in the middle of the compression: no timer, no dependence on
+            // a free thread-pool thread, and no seconds of CPU time spent by the test suite.
             var data = RandomData(4 * 1024 * 1024, 7);
-            var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+            var cancellation = new CancellationTokenSource();
             var provider = new LzmaCompressionProvider(new LzmaProperties { Level = 9 });
 
-            var encoder = provider.CreateCompressStream(new MemoryStream(), cancellation.Token);
+            var encoder = provider.CreateCompressStream(
+                new CancelAfterBytesWritten(4096, cancellation), cancellation.Token);
             encoder.Write(data, 0, data.Length);
 
             var clock = System.Diagnostics.Stopwatch.StartNew();
             Assert.ThrowsAny<OperationCanceledException>(() => encoder.Dispose());
-            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10),
+            Assert.True(cancellation.IsCancellationRequested);
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5),
                 $"compression did not stop promptly after cancellation ({clock.Elapsed.TotalSeconds:F1}s)");
+        }
+
+        /// <summary>Cancels a token once a given number of bytes has been written to it.</summary>
+        private sealed class CancelAfterBytesWritten : MemoryStream
+        {
+            private readonly int _threshold;
+            private readonly CancellationTokenSource _cancellation;
+            private long _written;
+
+            public CancelAfterBytesWritten(int threshold, CancellationTokenSource cancellation)
+            {
+                _threshold = threshold;
+                _cancellation = cancellation;
+            }
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                base.Write(buffer, offset, count);
+                CancelOnceBusy(count);
+            }
+
+            public override void WriteByte(byte value)
+            {
+                base.WriteByte(value);
+                CancelOnceBusy(1);
+            }
+
+            private void CancelOnceBusy(int justWritten)
+            {
+                _written += justWritten;
+                if (_written >= _threshold && !_cancellation.IsCancellationRequested)
+                    _cancellation.Cancel();
+            }
         }
 
         [Fact]

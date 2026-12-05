@@ -9,10 +9,22 @@ using Xunit;
 namespace DifferentialTest.Differ
 {
     /// <summary>
+    /// Runs alone: these tests measure wall-clock latency, which says nothing while other test
+    /// classes saturate the CPU of a small CI runner — and the timer callbacks that request
+    /// cancellation are themselves delayed when no thread-pool thread is free.
+    /// </summary>
+    [CollectionDefinition(Name, DisableParallelization = true)]
+    public class CancellationCollection
+    {
+        public const string Name = "Cancellation latency";
+    }
+
+    /// <summary>
     /// Acceptance tests for cancellation: a cancelled diff/patch must surface
     /// <see cref="OperationCanceledException"/> promptly (bounded latency budget), not after the
     /// full computation completes.
     /// </summary>
+    [Collection(CancellationCollection.Name)]
     public class CancellationTests : IDisposable
     {
         private readonly string _testDir;
