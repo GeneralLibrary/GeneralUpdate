@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using GeneralUpdate.Core.Compress;
 using GeneralUpdate.Core.Configuration;
 using GeneralUpdate.Core.Download;
 using GeneralUpdate.Core.Download.Abstractions;
@@ -163,6 +164,57 @@ public class FailureReportingTests : IDisposable
         Assert.Equal(2, report.Type);
         Assert.Equal((int)UpdateStatus.Failure, report.Status);
         Assert.Null(report.Category); // no fallback middleware ran, so no stage is guessed
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PackagePassword_FlagDecidesWhetherItIsUsedAsIsOrDecrypted(bool isPlaintext)
+    {
+        // An OSS version file ships the archive password as-is; the version API ships it as
+        // ciphertext. Only the record's flag tells AbstractStrategy which one it is looking at.
+        var packages = Path.Combine(_root, "packages");
+        var install = Path.Combine(_root, "install");
+        var source = Path.Combine(_root, "source");
+        Directory.CreateDirectory(packages);
+        Directory.CreateDirectory(install);
+        Directory.CreateDirectory(source);
+        await File.WriteAllTextAsync(Path.Combine(source, "applied.txt"), "password applied");
+        const string password = "plain-secret";
+        var package = Path.Combine(packages, "app.zip");
+        new GeneralZipCompressionStrategy(Format.Zip).Compress(source, package, false, Encoding.UTF8, password);
+        static string Hash(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+
+        var reporter = new RecordingReporter();
+        var context = NewContext();
+        context.InstallPath = install;
+        context.TempPath = packages;
+        context.ReportType = 2;
+        context.UpdateVersions = new()
+        {
+            new() { Name = "app", Version = "2.0.0", RecordId = 707, AppType = (int)AppType.Client,
+                PackageType = (int)PackageType.Full, Hash = Hash(package), Password = password,
+                IsPasswordPlaintext = isPlaintext }
+        };
+        var platform = new WindowsStrategy { Reporter = reporter };
+        platform.Create(context);
+
+        await platform.ExecuteAsync();
+
+        var report = Assert.Single(reporter.Reports);
+        Assert.Equal(707, report.RecordId);
+        var applied = Path.Combine(install, "applied.txt");
+        if (isPlaintext)
+        {
+            Assert.Equal("password applied", await File.ReadAllTextAsync(applied));
+            Assert.Equal((int)UpdateStatus.Success, report.Status);
+        }
+        else
+        {
+            // Read as ciphertext, the password does not decrypt: nothing is applied and the failure is reported.
+            Assert.False(File.Exists(applied));
+            Assert.Equal((int)UpdateStatus.Failure, report.Status);
+        }
     }
 
     [Theory]
