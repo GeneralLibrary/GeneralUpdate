@@ -506,6 +506,10 @@ public class NewFeaturesTests
         Assert.False(RetryPolicy.IsTransient(new DriverValidationException("bad", "Integrity")));
         Assert.True(RetryPolicy.IsTransient(new IOException("locked")));
         Assert.False(RetryPolicy.IsTransient(new ArgumentException("bad arg")));
+
+        // A backup failure is retryable by default, and a backup implementation can rule that out.
+        Assert.True(RetryPolicy.IsTransient(new DriverBackupException("copy failed")));
+        Assert.False(RetryPolicy.IsTransient(new DriverBackupException("backup location misconfigured") { CanRetry = false }));
     }
 
     #endregion

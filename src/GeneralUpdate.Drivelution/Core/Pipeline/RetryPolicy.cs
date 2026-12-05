@@ -119,7 +119,7 @@ public class RetryPolicy
         {
             CommandExecutionException cex => cex.CanRetry,
             DriverInstallationException die => die.CanRetry,
-            DriverBackupException => true,
+            DriverBackupException dbe => dbe.CanRetry,
             IOException => true,
             _ => false
         };
