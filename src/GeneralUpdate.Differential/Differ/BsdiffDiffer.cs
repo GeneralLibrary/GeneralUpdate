@@ -3,6 +3,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using GeneralUpdate.Differential.Abstractions;
+using GeneralUpdate.Differential.Formats;
 
 namespace GeneralUpdate.Differential.Differ
 {
@@ -15,22 +16,27 @@ namespace GeneralUpdate.Differential.Differ
     /// Default: <see cref="BZip2CompressionProvider"/> (backward compatible).
     /// Use <see cref="DeflateCompressionProvider"/> (0x01) for faster decompression.
     ///
-    /// Thread-safety: this class is safe for concurrent calls provided the
-    /// configured <see cref="ICompressionProvider"/> is thread-safe.
-    /// The built-in providers (<see cref="BZip2CompressionProvider"/>,
-    /// <see cref="DeflateCompressionProvider"/>, <see cref="BrotliCompressionProvider"/>)
-    /// are all safe for concurrent use.
+    /// <para>
+    /// Every patch written by <see cref="Clean"/> carries an integrity trailer (see
+    /// <see cref="Formats.PatchFooter"/>) holding the SHA256 of the base file and of the produced
+    /// file. <see cref="Dirty"/> verifies the local base file before applying and the produced file
+    /// afterwards; a mismatch raises <see cref="PatchBaseMismatchException"/> /
+    /// <see cref="PatchVerificationException"/> and never touches the original file. Footer-less
+    /// (legacy) patches are applied without verification, preserving historical behaviour.
+    /// </para>
+    ///
+    /// <para>
+    /// Thread-safety: this class is safe for concurrent calls provided the configured
+    /// <see cref="ICompressionProvider"/> is thread-safe. The built-in providers
+    /// (<see cref="BZip2CompressionProvider"/>, <see cref="DeflateCompressionProvider"/>,
+    /// <see cref="BrotliCompressionProvider"/>) are all safe for concurrent use.
+    /// </para>
     /// </remarks>
     public class BsdiffDiffer : IBinaryDiffer
     {
         #region Private Members
 
-        private const long FileSignature = 0x3034464649445342L; // "BSDIFF40"
-        private const int HeaderSize = 32;
-        // Extended header adds 1 byte for compression format version after the 32-byte BSDIFF header.
-        // Legacy patches have exactly 32-byte headers -> treated as BZip2 (0x00).
-        // New patches have 33-byte headers -> the 33rd byte selects compression: 0x00=BZip2, 0x01=Brotli.
-        private const int ExtendedHeaderSize = 33;
+        private const int BufferSize = 1048576;
 
         private readonly ICompressionProvider _compressionProvider;
 
@@ -63,14 +69,14 @@ namespace GeneralUpdate.Differential.Differ
         public Task CleanAsync(string oldFilePath, string newFilePath, string patchFilePath, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return Clean(oldFilePath, newFilePath, patchFilePath);
+            return Task.Run(() => Clean(oldFilePath, newFilePath, patchFilePath, cancellationToken), cancellationToken);
         }
 
         /// <inheritdoc/>
         public Task DirtyAsync(string oldFilePath, string newFilePath, string patchFilePath, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return Dirty(oldFilePath, newFilePath, patchFilePath);
+            return Task.Run(() => Dirty(oldFilePath, newFilePath, patchFilePath, cancellationToken), cancellationToken);
         }
 
         #endregion IBinaryDiffer Implementation
@@ -78,54 +84,98 @@ namespace GeneralUpdate.Differential.Differ
         #region Public Methods
 
         /// <summary>
-        /// Generates a BSDIFF patch from oldfilePath to patchPath.
+        /// Generates a BSDIFF patch from oldfilePath to patchPath, with an integrity footer.
         /// </summary>
-        public async Task Clean(string oldfilePath, string newfilePath, string patchPath)
+        public async Task Clean(string oldfilePath, string newfilePath, string patchPath,
+            CancellationToken cancellationToken = default)
         {
             await Task.Run(() =>
             {
                 ValidationParameters(oldfilePath, newfilePath, patchPath);
+                cancellationToken.ThrowIfCancellationRequested();
 
-                using (var output = new FileStream(patchPath, FileMode.Create))
+                byte[] oldBytes = File.ReadAllBytes(oldfilePath);
+                byte[] newBytes = File.ReadAllBytes(newfilePath);
+
+                // Hashes are computed while the files are already resident; no extra I/O pass.
+                byte[] baseHash = HashUtility.ComputeSha256(oldBytes);
+                byte[] targetHash = HashUtility.ComputeSha256(newBytes);
+
+                bool cancelled = false;
+                try
                 {
-                    var oldBytes = File.ReadAllBytes(oldfilePath);
-                    var newBytes = File.ReadAllBytes(newfilePath);
+                    CleanTo(oldBytes, newBytes, baseHash, targetHash, patchPath, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelled = true;
+                    throw;
+                }
+                finally
+                {
+                    if (cancelled)
+                    {
+                        // A half-written patch is worthless; drop it so no caller mistakes it for output.
+                        try { File.Delete(patchPath); } catch { /* best-effort cleanup */ }
+                    }
+                }
+            });
+        }
 
+        private void CleanTo(byte[] oldBytes, byte[] newBytes, byte[] baseHash, byte[] targetHash,
+            string patchPath, CancellationToken cancellationToken)
+        {
+            using (var output = new FileStream(patchPath, FileMode.Create))
+            {
                     // Header layout:
                     //   0    8   "BSDIFF40" (magic)
                     //   8    8   length of compressed ctrl block
                     //  16    8   length of compressed diff block
                     //  24    8   length of new file
-                    //  32    1   compression format version (0x00=BZip2, 0x01=Brotli)
-                    byte[] header = new byte[ExtendedHeaderSize];
-                    WriteInt64(FileSignature, header, 0);
-                    WriteInt64(0, header, 8);
-                    WriteInt64(0, header, 16);
-                    WriteInt64(newBytes.Length, header, 24);
-                    header[32] = _compressionProvider.FormatVersion;
+                    //  32    1   compression format with the footer flag set (0x80|format:
+                    //            0x00=BZip2, 0x01=Deflate, 0x02=Brotli, 0x03=LZMA)
+                    byte[] header = new byte[BsdiffFormat.ExtendedHeaderSize];
+                    BsdiffFormat.WriteInt64(BsdiffFormat.FileSignature, header, 0);
+                    BsdiffFormat.WriteInt64(0, header, 8);
+                    BsdiffFormat.WriteInt64(0, header, 16);
+                    BsdiffFormat.WriteInt64(newBytes.Length, header, 24);
+                    header[32] = PatchFooter.EncodeHeaderByte(_compressionProvider.FormatVersion);
 
                     long startPosition = output.Position;
                     output.Write(header, 0, header.Length);
 
-                    int[] I = SuffixSort(oldBytes);
+                    int[] I = SuffixSort(oldBytes, cancellationToken);
 
-                    byte[] db = new byte[newBytes.Length];
-                    byte[] eb = new byte[newBytes.Length];
-
-                    int dblen = 0;
-                    int eblen = 0;
-
-                    using (var compressStream = _compressionProvider.CreateCompressStream(output))
+                    // Diff/extra accumulators each grow to the new file size. Small and medium
+                    // files accumulate in preallocated heap buffers (same peak as the original
+                    // implementation, zero disk I/O); files beyond ScratchMemoryThreshold fall
+                    // back to delete-on-close scratch files so generation peak stays bounded no
+                    // matter how large the input.
+                    using (Stream dbScratch = CreateAccumulator(newBytes.Length))
+                    using (Stream ebScratch = CreateAccumulator(newBytes.Length))
+                    {
+                    using (var compressStream = _compressionProvider.CreateCompressStream(output, cancellationToken))
                     {
                         // Compute the differences, writing ctrl as we go
+                        int cancellationBudget = 0;
                         int scan = 0;
                         int pos = 0;
                         int len = 0;
                         int lastscan = 0;
                         int lastpos = 0;
                         int lastoffset = 0;
+                        // Mirror of the applier's old-file position: the old offset the
+                        // applier is parked at when this tuple begins.
+                        int oldPosMirror = 0;
                         while (scan < newBytes.Length)
                         {
+                            // Periodic cancellation checkpoint (kept coarse to stay off the hot path).
+                            if (++cancellationBudget >= 256)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                cancellationBudget = 0;
+                            }
+
                             int oldscore = 0;
 
                             for (int scsc = scan += len; scan < newBytes.Length; scan++)
@@ -206,22 +256,24 @@ namespace GeneralUpdate.Differential.Differ
                                 }
 
                                 for (int i = 0; i < lenf; i++)
-                                    db[dblen + i] = (byte)(newBytes[lastscan + i] - oldBytes[lastpos + i]);
+                                    dbScratch.WriteByte((byte)(newBytes[lastscan + i] - oldBytes[lastpos + i]));
                                 for (int i = 0; i < (scan - lenb) - (lastscan + lenf); i++)
-                                    eb[eblen + i] = newBytes[lastscan + lenf + i];
-
-                                dblen += lenf;
-                                eblen += (scan - lenb) - (lastscan + lenf);
+                                    ebScratch.WriteByte(newBytes[lastscan + lenf + i]);
 
                                 byte[] buf = new byte[8];
-                                WriteInt64(lenf, buf, 0);
+                                BsdiffFormat.WriteInt64(lenf, buf, 0);
                                 compressStream.Write(buf, 0, 8);
 
-                                WriteInt64((scan - lenb) - (lastscan + lenf), buf, 0);
+                                BsdiffFormat.WriteInt64((scan - lenb) - (lastscan + lenf), buf, 0);
                                 compressStream.Write(buf, 0, 8);
 
-                                WriteInt64((pos - lenb) - (lastpos + lenf), buf, 0);
+                                // Upstream BSDIFF semantics: ctrl[2] is applied BEFORE this
+                                // tuple's diff read, so it is the offset from the old position the
+                                // applier holds (oldPosMirror) to this tuple's diff base
+                                // (lastpos). The mirror then advances past our diff read.
+                                BsdiffFormat.WriteInt64(lastpos - oldPosMirror, buf, 0);
                                 compressStream.Write(buf, 0, 8);
+                                oldPosMirror = lastpos + lenf;
 
                                 lastscan = scan - lenb;
                                 lastpos = pos - lenb;
@@ -232,232 +284,315 @@ namespace GeneralUpdate.Differential.Differ
 
                     // Compute size of compressed ctrl data
                     long controlEndPosition = output.Position;
-                    WriteInt64(controlEndPosition - startPosition - ExtendedHeaderSize, header, 8);
+                    BsdiffFormat.WriteInt64(controlEndPosition - startPosition - BsdiffFormat.ExtendedHeaderSize, header, 8);
 
                     // Write compressed diff data
-                    using (var compressStream = _compressionProvider.CreateCompressStream(output))
+                    using (var compressStream = _compressionProvider.CreateCompressStream(output, cancellationToken))
                     {
-                        compressStream.Write(db, 0, dblen);
+                        dbScratch.Position = 0;
+                        PatchIo.CopyWithCancellation(dbScratch, compressStream, cancellationToken);
                     }
 
                     // Compute size of compressed diff data
                     long diffEndPosition = output.Position;
-                    WriteInt64(diffEndPosition - controlEndPosition, header, 16);
+                    BsdiffFormat.WriteInt64(diffEndPosition - controlEndPosition, header, 16);
 
                     // Write compressed extra data
-                    using (var compressStream = _compressionProvider.CreateCompressStream(output))
+                    using (var compressStream = _compressionProvider.CreateCompressStream(output, cancellationToken))
                     {
-                        compressStream.Write(eb, 0, eblen);
+                        ebScratch.Position = 0;
+                        PatchIo.CopyWithCancellation(ebScratch, compressStream, cancellationToken);
+                    }
+
+                    // Integrity trailer: base + target SHA256. Announced by the header's footer flag,
+                    // so readers of this version require it and older releases reject the patch
+                    // instead of mis-applying it.
+                    cancellationToken.ThrowIfCancellationRequested();
+                    PatchFooter.Create(baseHash, targetHash).Write(output);
                     }
 
                     // Seek to the beginning, write the header, then seek back to end
+                    cancellationToken.ThrowIfCancellationRequested();
                     long endPosition = output.Position;
                     output.Position = startPosition;
                     output.Write(header, 0, header.Length);
                     output.Position = endPosition;
                 }
-            });
         }
 
         /// <summary>
         /// Applies a BSDIFF patch to produce the new file.
-        /// Supports both legacy (32-byte header) and extended (33-byte header) patches.
+        /// Supports patches written by this version (integrity footer, verified) and the footer-less
+        /// formats of earlier releases and of upstream BSDIFF (applied without verification, with
+        /// their historical seek timing). I/O is asynchronous; the cancellation token is observed
+        /// between chunks, on every exact read and while hashing.
         /// </summary>
-        public async Task Dirty(string oldfilePath, string newfilePath, string patchPath)
+        /// <exception cref="PatchFormatException">
+        /// Thrown when the patch is truncated, structurally corrupt, uses an unsupported compression
+        /// format, or cannot be decoded. The partially written output file is deleted.
+        /// </exception>
+        /// <exception cref="PatchBaseMismatchException">Thrown when the local base file does not match the patch's recorded base hash.</exception>
+        /// <exception cref="PatchVerificationException">Thrown when the produced file does not match the patch's recorded target hash (the output file is deleted).</exception>
+        /// <exception cref="OperationCanceledException">Thrown when the operation is cancelled (the partially written output file is deleted).</exception>
+        public async Task Dirty(string oldfilePath, string newfilePath, string patchPath, CancellationToken cancellationToken = default)
         {
-            await Task.Run(() =>
+            ValidationParameters(oldfilePath, newfilePath, patchPath);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            PatchFormatInfo formatInfo;
+            using (var probeStream = OpenPatchStream(patchPath))
             {
-                ValidationParameters(oldfilePath, newfilePath, patchPath);
+                formatInfo = PatchFormatDetector.Read(probeStream);
+            }
 
-                using (var input = new FileStream(oldfilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var output = new FileStream(newfilePath, FileMode.Create))
+            // Verify the local base file against the patch's recorded base hash before any
+            // byte of the output is written. A mismatch means the patch would silently
+            // corrupt the target file.
+            if (formatInfo.Footer != null)
+                await VerifyBaseFileAsync(oldfilePath, formatInfo.Footer, cancellationToken).ConfigureAwait(false);
+
+            ICompressionProvider decompressionProvider =
+                PatchFormatDetector.ResolveProvider(formatInfo.CompressionFormat);
+
+            try
+            {
+                await WritePatchedFileAsync(oldfilePath, newfilePath, patchPath, formatInfo, decompressionProvider,
+                    cancellationToken).ConfigureAwait(false);
+
+                // Verify the produced file against the patch's recorded target hash. On mismatch
+                // the output is removed so no caller can mistake a corrupt file for a success.
+                if (formatInfo.Footer != null)
+                    await VerifyOutputFileAsync(newfilePath, formatInfo.Footer, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled: the output is incomplete or unverified by definition.
+                PatchIo.TryDeleteFile(newfilePath);
+                throw;
+            }
+            catch (Exception ex) when (PatchIo.IsPatchContentFailure(ex))
+            {
+                // Decoders report damage in their own exception types, none of which is a
+                // PatchException; without this translation a caller that recovers from patch
+                // failures (the full-file fallback) is never reached for a corrupt download.
+                PatchIo.TryDeleteFile(newfilePath);
+                throw new PatchFormatException(
+                    $"Corrupt patch '{patchPath}': it is truncated or its data cannot be decoded " +
+                    $"({ex.GetType().Name}: {ex.Message}).", ex);
+            }
+
+            // Atomic replacement (if needed) is handled by the caller
+            // (e.g. DefaultDirtyStrategy.ApplyPatch).
+        }
+
+        /// <summary>Decompresses the three patch blocks and writes the patched file to <paramref name="newfilePath"/>.</summary>
+        private static async Task WritePatchedFileAsync(
+            string oldfilePath,
+            string newfilePath,
+            string patchPath,
+            PatchFormatInfo formatInfo,
+            ICompressionProvider decompressionProvider,
+            CancellationToken cancellationToken)
+        {
+            using (var input = new FileStream(oldfilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var output = new FileStream(newfilePath, FileMode.Create))
+            {
+                long controlLength = formatInfo.ControlLength;
+                long diffLength = formatInfo.DiffLength;
+                long newSize = formatInfo.NewSize;
+                int actualHeaderSize = formatInfo.HeaderSize;
+
+                byte[] newData = new byte[BufferSize];
+                byte[] oldData = new byte[BufferSize];
+
+                // Read three parts of the patch in parallel
+                using (var compressedControlStream = OpenPatchStream(patchPath))
+                using (var compressedDiffStream = OpenPatchStream(patchPath))
+                using (var compressedExtraStream = OpenPatchStream(patchPath))
                 {
-                    long controlLength, diffLength, newSize;
-                    byte formatVersion;
-                    int actualHeaderSize;
+                    // Seek to the start of each part (using the correct header size)
+                    compressedControlStream.Seek(actualHeaderSize, SeekOrigin.Current);
+                    compressedDiffStream.Seek(actualHeaderSize + controlLength, SeekOrigin.Current);
+                    compressedExtraStream.Seek(actualHeaderSize + controlLength + diffLength, SeekOrigin.Current);
 
-                    // Read and detect header format
-                    using (var patchStream = OpenPatchStream(patchPath))
+                    // Decompress each part
+                    using (var controlStream = decompressionProvider.CreateDecompressStream(compressedControlStream, cancellationToken))
+                    using (var diffStream = decompressionProvider.CreateDecompressStream(compressedDiffStream, cancellationToken))
+                    using (var extraStream = decompressionProvider.CreateDecompressStream(compressedExtraStream, cancellationToken))
                     {
-                        if (!patchStream.CanRead)
-                            throw new ArgumentException("Patch stream must be readable.", nameof(patchPath));
-                        if (!patchStream.CanSeek)
-                            throw new ArgumentException("Patch stream must be seekable.", nameof(patchPath));
+                        long[] control = new long[3];
+                        byte[] buffer = new byte[8];
 
-                        // Read 32-byte BSDIFF header
-                        byte[] header = ReadExactly(patchStream, HeaderSize);
+                        int oldPosition = 0;
+                        int newPosition = 0;
 
-                        // Check magic
-                        long signature = ReadInt64(header, 0);
-                        if (signature != FileSignature)
-                            throw new InvalidOperationException("Corrupt patch: invalid magic signature.");
+                        // The seek convention is fixed by the header, never guessed. Patches of
+                        // this version apply ctrl[2] before this tuple's diff read: it jumps from
+                        // the previous tuple's diff end to this tuple's diff base. Footer-less
+                        // patches come from generators that expressed ctrl[2] relative to the
+                        // position AFTER this tuple's diff read, so for those it is applied at the
+                        // end of the tuple, exactly like every earlier reader did.
+                        bool seekBeforeRead = formatInfo.SeekBeforeRead;
 
-                        // Read lengths from header
-                        controlLength = ReadInt64(header, 8);
-                        diffLength = ReadInt64(header, 16);
-                        newSize = ReadInt64(header, 24);
-                        if (controlLength < 0 || diffLength < 0 || newSize < 0)
-                            throw new InvalidOperationException("Corrupt patch: negative length in header.");
-
-                        // Detect compression format version:
-                        // Peek the byte at offset 32. If it looks like a valid format version
-                        // (0x00 or 0x01), treat it as an extended header. Otherwise, it is a
-                        // legacy patch and the byte is the start of compressed data.
-                        if (patchStream.Position < patchStream.Length)
+                        while (newPosition < newSize)
                         {
-                            byte[] formatByte = ReadExactly(patchStream, 1);
-                            byte candidate = formatByte[0];
+                            // Cancellation checkpoint per control tuple: chunk granularity without
+                            // measurable hot-path overhead.
+                            cancellationToken.ThrowIfCancellationRequested();
 
-                            if (candidate == BZip2FormatVersion || candidate == DeflateFormatVersion
-                                || candidate == BrotliFormatVersion
-                               )
+                            // Read control data
+                            for (int i = 0; i < 3; i++)
                             {
-                                formatVersion = candidate;
-                                actualHeaderSize = ExtendedHeaderSize;
+                                await BsdiffFormat.ReadExactlyAsync(controlStream, buffer, 0, 8, cancellationToken).ConfigureAwait(false);
+                                control[i] = BsdiffFormat.ReadInt64(buffer, 0);
                             }
-                            else
+
+                            // Sanity-check
+                            if (newPosition + control[0] > newSize)
+                                throw new PatchFormatException("Corrupt patch: diff data exceeds new file size.");
+                            if (control[0] > int.MaxValue)
+                                throw new PatchFormatException(
+                                    $"Corrupt patch: diff block length {control[0]} exceeds maximum supported size ({int.MaxValue}).");
+
+                            if (seekBeforeRead)
                             {
-                                // Legacy patch: byte 32 is compressed data, not a format marker.
-                                formatVersion = BZip2FormatVersion;
-                                actualHeaderSize = HeaderSize;
+                                // ctrl[2] jumps from the previous tuple's diff end to this tuple's diff base.
+                                var seekAhead = oldPosition + control[2];
+                                if (seekAhead > int.MaxValue || seekAhead < 0)
+                                    throw new PatchFormatException(
+                                        $"Corrupt patch: seek offset overflows int: {seekAhead}.");
+                                oldPosition = (int)seekAhead;
                             }
-                        }
-                        else
-                        {
-                            // File ends exactly at 32 bytes (degenerate case).
-                            formatVersion = BZip2FormatVersion;
-                            actualHeaderSize = HeaderSize;
-                        }
-                    }
 
-                    // Select decompression provider based on detected format version
-                    ICompressionProvider decompressionProvider = formatVersion switch
-                    {
-                        BZip2FormatVersion => new BZip2CompressionProvider(),
-                        DeflateFormatVersion => new DeflateCompressionProvider(),
-#if NET6_0_OR_GREATER
-                        BrotliFormatVersion => new BrotliCompressionProvider(),
-#endif
-                        _ => throw new InvalidOperationException(
-                            $"Unsupported patch compression format version: 0x{formatVersion:X2}")
-                    };
+                            // Seek old file to the position that the new data is diffed against
+                            input.Position = oldPosition;
 
-                    const int c_bufferSize = 1048576;
-                    byte[] newData = new byte[c_bufferSize];
-                    byte[] oldData = new byte[c_bufferSize];
-
-                    // Read three parts of the patch in parallel
-                    using (var compressedControlStream = OpenPatchStream(patchPath))
-                    using (var compressedDiffStream = OpenPatchStream(patchPath))
-                    using (var compressedExtraStream = OpenPatchStream(patchPath))
-                    {
-                        // Seek to the start of each part (using the correct header size)
-                        compressedControlStream.Seek(actualHeaderSize, SeekOrigin.Current);
-                        compressedDiffStream.Seek(actualHeaderSize + controlLength, SeekOrigin.Current);
-                        compressedExtraStream.Seek(actualHeaderSize + controlLength + diffLength, SeekOrigin.Current);
-
-                        // Decompress each part
-                        using (var controlStream = decompressionProvider.CreateDecompressStream(compressedControlStream))
-                        using (var diffStream = decompressionProvider.CreateDecompressStream(compressedDiffStream))
-                        using (var extraStream = decompressionProvider.CreateDecompressStream(compressedExtraStream))
-                        {
-                            long[] control = new long[3];
-                            byte[] buffer = new byte[8];
-
-                            int oldPosition = 0;
-                            int newPosition = 0;
-
-                            while (newPosition < newSize)
+                            int bytesToCopy = (int)control[0];
+                            while (bytesToCopy > 0)
                             {
-                                // Read control data
-                                for (int i = 0; i < 3; i++)
-                                {
-                                    ReadExactly(controlStream, buffer, 0, 8);
-                                    control[i] = ReadInt64(buffer, 0);
-                                }
+                                int actualBytesToCopy = Math.Min(bytesToCopy, BufferSize);
 
-                                // Sanity-check
-                                if (newPosition + control[0] > newSize)
-                                    throw new InvalidOperationException("Corrupt patch: diff data exceeds new file size.");
-                                if (control[0] > int.MaxValue)
-                                    throw new InvalidDataException(
-                                        $"Corrupt patch: diff block length {control[0]} exceeds maximum supported size ({int.MaxValue}).");
+                                // Read diff string
+                                await BsdiffFormat.ReadExactlyAsync(diffStream, newData, 0, actualBytesToCopy, cancellationToken).ConfigureAwait(false);
 
-                                // Seek old file to the position that the new data is diffed against
-                                input.Position = oldPosition;
+                                // Add old data to diff string
+                                var remainingInput = input.Length - input.Position;
+                                int availableInputBytes = Math.Min(actualBytesToCopy,
+                                    remainingInput > int.MaxValue ? int.MaxValue : (int)remainingInput);
+                                await BsdiffFormat.ReadExactlyAsync(input, oldData, 0, availableInputBytes, cancellationToken).ConfigureAwait(false);
 
-                                int bytesToCopy = (int)control[0];
-                                while (bytesToCopy > 0)
-                                {
-                                    int actualBytesToCopy = Math.Min(bytesToCopy, c_bufferSize);
+                                for (int index = 0; index < availableInputBytes; index++)
+                                    newData[index] += oldData[index];
 
-                                    // Read diff string
-                                    ReadExactly(diffStream, newData, 0, actualBytesToCopy);
+                                await output.WriteAsync(newData, 0, actualBytesToCopy, cancellationToken).ConfigureAwait(false);
 
-                                    // Add old data to diff string
-                                    var remainingInput = input.Length - input.Position;
-                                    int availableInputBytes = Math.Min(actualBytesToCopy,
-                                        remainingInput > int.MaxValue ? int.MaxValue : (int)remainingInput);
-                                    ReadExactly(input, oldData, 0, availableInputBytes);
+                                // Adjust counters
+                                newPosition += actualBytesToCopy;
+                                oldPosition += actualBytesToCopy;
+                                bytesToCopy -= actualBytesToCopy;
+                            }
 
-                                    for (int index = 0; index < availableInputBytes; index++)
-                                        newData[index] += oldData[index];
+                            // Sanity-check
+                            if (newPosition + control[1] > newSize)
+                                throw new PatchFormatException("Corrupt patch: extra data exceeds new file size.");
+                            if (control[1] > int.MaxValue)
+                                throw new PatchFormatException(
+                                    $"Corrupt patch: extra block length {control[1]} exceeds maximum supported size ({int.MaxValue}).");
 
-                                    output.Write(newData, 0, actualBytesToCopy);
+                            // Read extra string
+                            bytesToCopy = (int)control[1];
+                            while (bytesToCopy > 0)
+                            {
+                                int actualBytesToCopy = Math.Min(bytesToCopy, BufferSize);
 
-                                    // Adjust counters
-                                    newPosition += actualBytesToCopy;
-                                    oldPosition += actualBytesToCopy;
-                                    bytesToCopy -= actualBytesToCopy;
-                                }
+                                await BsdiffFormat.ReadExactlyAsync(extraStream, newData, 0, actualBytesToCopy, cancellationToken).ConfigureAwait(false);
+                                await output.WriteAsync(newData, 0, actualBytesToCopy, cancellationToken).ConfigureAwait(false);
 
-                                // Sanity-check
-                                if (newPosition + control[1] > newSize)
-                                    throw new InvalidOperationException("Corrupt patch: extra data exceeds new file size.");
-                                if (control[1] > int.MaxValue)
-                                    throw new InvalidDataException(
-                                        $"Corrupt patch: extra block length {control[1]} exceeds maximum supported size ({int.MaxValue}).");
+                                newPosition += actualBytesToCopy;
+                                bytesToCopy -= actualBytesToCopy;
+                            }
 
-                                // Read extra string
-                                bytesToCopy = (int)control[1];
-                                while (bytesToCopy > 0)
-                                {
-                                    int actualBytesToCopy = Math.Min(bytesToCopy, c_bufferSize);
-
-                                    ReadExactly(extraStream, newData, 0, actualBytesToCopy);
-                                    output.Write(newData, 0, actualBytesToCopy);
-
-                                    newPosition += actualBytesToCopy;
-                                    bytesToCopy -= actualBytesToCopy;
-                                }
-
-                                // Adjust position in old file (clamp to int range)
-                                var newOldPosition = oldPosition + control[2];
-                                if (newOldPosition > int.MaxValue || newOldPosition < 0)
-                                    throw new InvalidDataException(
-                                        $"Corrupt patch: seek offset overflows int: {newOldPosition}.");
-                                oldPosition = (int)newOldPosition;
+                            if (!seekBeforeRead)
+                            {
+                                // Historical convention: ctrl[2] jumps relative to this tuple's diff end.
+                                var seekAfter = oldPosition + control[2];
+                                if (seekAfter > int.MaxValue || seekAfter < 0)
+                                    throw new PatchFormatException(
+                                        $"Corrupt patch: seek offset overflows int: {seekAfter}.");
+                                oldPosition = (int)seekAfter;
                             }
                         }
                     }
                 }
-
-                // Atomic replacement (if needed) is handled by the caller
-                // (e.g. DefaultDirtyStrategy.ApplyPatch).
-            });
+            }
         }
 
         #endregion Public Methods
 
         #region Private Methods
 
-        private const byte BZip2FormatVersion = 0x00;
-        private const byte DeflateFormatVersion = 0x01;
-        private const byte BrotliFormatVersion = 0x02;
+        private static async Task VerifyBaseFileAsync(string oldfilePath, PatchFooter footer, CancellationToken cancellationToken)
+        {
+            byte[] actualHash = await HashUtility.ComputeFileSha256Async(oldfilePath, cancellationToken).ConfigureAwait(false);
+            if (!BytesEqual(footer.BaseHash, actualHash))
+                throw new PatchBaseMismatchException(
+                    $"Patch base mismatch: '{oldfilePath}' does not match the base file this patch was generated against. " +
+                    "Falling back to a full-file download is required; applying the patch would corrupt the file.",
+                    HashUtility.ToHex(footer.BaseHash),
+                    HashUtility.ToHex(actualHash));
+        }
+
+        private static async Task VerifyOutputFileAsync(string newfilePath, PatchFooter footer, CancellationToken cancellationToken)
+        {
+            byte[] actualHash = await HashUtility.ComputeFileSha256Async(newfilePath, cancellationToken).ConfigureAwait(false);
+            if (!BytesEqual(footer.TargetHash, actualHash))
+            {
+                // Remove the corrupt output so no caller can mistake it for a success.
+                PatchIo.TryDeleteFile(newfilePath);
+                throw new PatchVerificationException(
+                    $"Patch verification failed: '{newfilePath}' produced by the patch does not match the recorded target hash. " +
+                    "The produced file has been deleted; the original file is untouched.",
+                    HashUtility.ToHex(footer.TargetHash),
+                    HashUtility.ToHex(actualHash));
+            }
+        }
+
+        private static bool BytesEqual(byte[] left, byte[] right)
+        {
+            if (left.Length != right.Length) return false;
+            for (int i = 0; i < left.Length; i++)
+            {
+                if (left[i] != right[i]) return false;
+            }
+            return true;
+        }
 
         private static FileStream OpenPatchStream(string patchPath)
         {
             return new FileStream(patchPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        }
+
+        /// <summary>
+        /// Accumulator memory/disk threshold: below it the diff/extra blocks live in the heap
+        /// (fast path, same as the original implementation); above it they spill to scratch files
+        /// to keep the generation-time peak bounded.
+        /// </summary>
+        private const int ScratchMemoryThreshold = 64 * 1024 * 1024;
+
+        /// <summary>
+        /// Creates the diff/extra accumulator: a heap stream sized exactly to the new file for
+        /// typical inputs, or a delete-on-close scratch file for oversized ones.
+        /// </summary>
+        private static Stream CreateAccumulator(int newFileSize)
+        {
+            if (newFileSize <= ScratchMemoryThreshold)
+                return new MemoryStream(newFileSize);
+
+            var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+            return new BufferedStream(
+                new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None,
+                    4096, FileOptions.DeleteOnClose | FileOptions.SequentialScan),
+                1 << 16);
         }
 
         private static void ValidationParameters(string oldfilePath, string newfilePath, string patchPath)
@@ -524,6 +659,25 @@ namespace GeneralUpdate.Differential.Differ
 
         private static void Split(int[] I, int[] v, int start, int len, int h)
         {
+            // The stock implementation recurses on two sub-buckets per level; pathological inputs
+            // can drive recursion depth to O(n) and overflow the stack. An explicit stack of
+            // pending sub-buckets keeps the algorithm identical (h never changes across the
+            // recursion, so it stays out of the stack) while bounding managed stack usage. The
+            // stack lives in two pooled int arrays with doubling growth — no per-push allocation.
+            int cap = 256;
+            var stackStart = new int[cap];
+            var stackLen = new int[cap];
+            int sp = 0;
+            stackStart[0] = start;
+            stackLen[0] = len;
+            sp = 1;
+
+            while (sp > 0)
+            {
+                sp--;
+                start = stackStart[sp];
+                len = stackLen[sp];
+
             if (len < 16)
             {
                 int j;
@@ -551,7 +705,7 @@ namespace GeneralUpdate.Differential.Differ
                     if (j == 1)
                         I[k] = -1;
                 }
-                return;
+                continue; // leaf done; process remaining sub-buckets
             }
 
             int x2 = v[I[start + len / 2] + h];
@@ -606,7 +760,17 @@ namespace GeneralUpdate.Differential.Differ
             }
 
             if (jj > start)
-                Split(I, v, start, jj - start, h);
+            {
+                if (sp == cap)
+                {
+                    cap *= 2;
+                    Array.Resize(ref stackStart, cap);
+                    Array.Resize(ref stackLen, cap);
+                }
+                stackStart[sp] = start;
+                stackLen[sp] = jj - start;
+                sp++;
+            }
 
             for (int i2 = 0; i2 < kk - jj; i2++)
                 v[I[jj + i2]] = kk - 1;
@@ -614,10 +778,21 @@ namespace GeneralUpdate.Differential.Differ
                 I[jj] = -1;
 
             if (start + len > kk)
-                Split(I, v, kk, start + len - kk, h);
+            {
+                if (sp == cap)
+                {
+                    cap *= 2;
+                    Array.Resize(ref stackStart, cap);
+                    Array.Resize(ref stackLen, cap);
+                }
+                stackStart[sp] = kk;
+                stackLen[sp] = start + len - kk;
+                sp++;
+            }
+            }
         }
 
-        private static int[] SuffixSort(byte[] oldData)
+        private static int[] SuffixSort(byte[] oldData, CancellationToken cancellationToken)
         {
             // Empty input: no suffixes to sort, return sentinel-only array.
             if (oldData.Length == 0)
@@ -663,6 +838,9 @@ namespace GeneralUpdate.Differential.Differ
 
             for (int h = 1; I[0] != -(oldData.Length + 1); h += h)
             {
+                // One checkpoint per doubling round keeps cancellation latency bounded
+                // without touching the inner sorting loops.
+                cancellationToken.ThrowIfCancellationRequested();
                 int len = 0;
                 int i = 0;
                 while (i < oldData.Length + 1)
@@ -690,79 +868,6 @@ namespace GeneralUpdate.Differential.Differ
                 I[v[i]] = i;
 
             return I;
-        }
-
-        /// <summary>
-        /// Writes a 64-bit signed integer in BSDIFF sign-magnitude encoding.
-        /// Bytes 0-6: magnitude bits 0-55. Byte 7 lower 7 bits: magnitude bits 56-62.
-        /// Byte 7 upper bit: sign flag (1 = negative).
-        /// Throws <see cref="ArgumentOutOfRangeException"/> when <paramref name="value"/>
-        /// is <see cref="long.MinValue"/> because BSDIFF sign-magnitude encoding cannot
-        /// represent -2^63 (requires a 64th magnitude bit).
-        /// </summary>
-        private static void WriteInt64(long value, byte[] buf, int offset)
-        {
-            if (value == long.MinValue)
-                throw new ArgumentOutOfRangeException(nameof(value),
-                    $"{nameof(WriteInt64)} cannot encode long.MinValue ({long.MinValue}) in BSDIFF sign-magnitude format.");
-            long magnitude = value < 0 ? -value : value;
-            buf[offset + 0] = (byte)(magnitude & 0xFF);
-            buf[offset + 1] = (byte)((magnitude >> 8) & 0xFF);
-            buf[offset + 2] = (byte)((magnitude >> 16) & 0xFF);
-            buf[offset + 3] = (byte)((magnitude >> 24) & 0xFF);
-            buf[offset + 4] = (byte)((magnitude >> 32) & 0xFF);
-            buf[offset + 5] = (byte)((magnitude >> 40) & 0xFF);
-            buf[offset + 6] = (byte)((magnitude >> 48) & 0xFF);
-            buf[offset + 7] = (byte)((magnitude >> 56) & 0x7F);
-            if (value < 0)
-                buf[offset + 7] |= 0x80;
-        }
-
-        /// <summary>
-        /// Reads a 64-bit signed integer in BSDIFF sign-magnitude encoding.
-        /// Inverse of <see cref="WriteInt64"/>.
-        /// </summary>
-        private static long ReadInt64(byte[] buf, int offset)
-        {
-            long value =
-                ((long)buf[offset + 0]) |
-                ((long)buf[offset + 1] << 8) |
-                ((long)buf[offset + 2] << 16) |
-                ((long)buf[offset + 3] << 24) |
-                ((long)buf[offset + 4] << 32) |
-                ((long)buf[offset + 5] << 40) |
-                ((long)buf[offset + 6] << 48) |
-                ((long)(buf[offset + 7] & 0x7F) << 56);
-            if ((buf[offset + 7] & 0x80) != 0)
-                value = -value;
-            return value;
-        }
-
-        private static byte[] ReadExactly(Stream stream, int count)
-        {
-            byte[] data = new byte[count];
-            int offset = 0;
-            while (count > 0)
-            {
-                int bytesRead = stream.Read(data, offset, count);
-                if (bytesRead == 0)
-                    throw new EndOfStreamException("Unexpected end of stream.");
-                offset += bytesRead;
-                count -= bytesRead;
-            }
-            return data;
-        }
-
-        private static void ReadExactly(Stream stream, byte[] buffer, int offset, int count)
-        {
-            while (count > 0)
-            {
-                int bytesRead = stream.Read(buffer, offset, count);
-                if (bytesRead == 0)
-                    throw new EndOfStreamException("Unexpected end of stream.");
-                offset += bytesRead;
-                count -= bytesRead;
-            }
         }
 
         #endregion Private Methods
