@@ -21,6 +21,10 @@ public class PushPayload : VersionIdentity
     [JsonPropertyName("Format")]
     public string? Format { get; set; }
 
+    /// <summary>Archive password issued by the server, encrypted under this client's AppKey-derived key.</summary>
+    [JsonPropertyName("Password")]
+    public string? Password { get; set; }
+
     [JsonPropertyName("IsForcibly")]
     public bool? IsForcibly { get; set; }
 

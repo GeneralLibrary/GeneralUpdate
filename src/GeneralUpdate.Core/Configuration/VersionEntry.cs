@@ -126,6 +126,25 @@ public class VersionEntry : VersionIdentity
     public string? Format { get; set; }
 
     /// <summary>
+    ///     The archive password issued by the server, encrypted (AES-256-GCM) under this
+    ///     client's AppKey-derived key. Decrypt with
+    ///     <see cref="Security.PackagePasswordCipher.Decrypt"/> using the AppSecretKey before
+    ///     passing it to the decompression pipeline. Null for unencrypted packages and for
+    ///     formats without encryption support (the pipeline skips it for those).
+    /// </summary>
+    [JsonPropertyName("password")]
+    public string? Password { get; set; }
+
+    /// <summary>
+    ///     <c>true</c> when <see cref="Password"/> is the archive password as-is instead of the
+    ///     server-issued ciphertext, and must be used without decryption. Set for OSS version
+    ///     files, whose <c>Password</c> field is plaintext because the developer packages those
+    ///     archives. <c>false</c> (the default) keeps the encrypted contract of the version API.
+    /// </summary>
+    [JsonPropertyName("passwordIsPlaintext")]
+    public bool IsPasswordPlaintext { get; set; }
+
+    /// <summary>
     ///     The size of the update package file in bytes.
     /// </summary>
     [JsonPropertyName("size")]
@@ -213,4 +232,21 @@ public class VersionEntry : VersionIdentity
     /// </summary>
     [JsonPropertyName("fallbackFullVersion")]
     public string? FallbackFullVersion { get; set; }
+
+    /// <summary>
+    ///     The encrypted archive password of the fallback full replacement package
+    ///     (same format as <see cref="Password"/>). Required when the fallback full
+    ///     package is encrypted while the chain package is not.
+    /// </summary>
+    [JsonPropertyName("fallbackFullPassword")]
+    public string? FallbackFullPassword { get; set; }
+
+    /// <summary>
+    ///     The archive format extension of the fallback full replacement package
+    ///     (e.g. ".zip", ".7z"). The downloaded fallback file is named with this
+    ///     extension, so the fallback pipeline context must resolve it the same way.
+    ///     Null falls back to the globally configured format.
+    /// </summary>
+    [JsonPropertyName("fallbackFullFormat")]
+    public string? FallbackFullFormat { get; set; }
 }
