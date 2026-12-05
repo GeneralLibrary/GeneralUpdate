@@ -150,6 +150,50 @@ public class OssDownloadSourceTests
         Assert.Equal("app-v2.zip", result.Assets[1].Name);
     }
 
+    [Fact]
+    public async Task ListAsync_FormatAndPassword_FlowToTheAsset_PasswordMarkedAsPlaintext()
+    {
+        // An OSS version file is written by the developer, so its password is plaintext and its
+        // format is authoritative. Consumers that normally receive server-issued ciphertext rely
+        // on the asset saying so.
+        var records = new List<OssVersionRecord>
+        {
+            new()
+            {
+                PacketName = "app-v3",
+                Version = "3.0.0",
+                Url = "http://example.com/app-v3.7z",
+                Hash = "abc123",
+                PubTime = new DateTime(2025, 6, 1),
+                Format = ".7z",
+                Password = "plain-secret"
+            }
+        };
+
+        var json = JsonSerializer.Serialize(records, OssVersionRecordJsonContext.Default.ListOssVersionRecord);
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected()
+            .Setup<Task<HttpResponseMessage>>("SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(new HttpResponseMessage
+            {
+                StatusCode = HttpStatusCode.OK,
+                Content = new StringContent(json)
+            });
+
+        var client = new HttpClient(handler.Object);
+        var source = new OssDownloadSource(client, ValidUrl);
+
+        var result = await source.ListAsync();
+
+        var asset = Assert.Single(result.Assets);
+        Assert.Equal("app-v3.7z", asset.Name);
+        Assert.Equal(".7z", asset.Format);
+        Assert.Equal("plain-secret", asset.Password);
+        Assert.True(asset.IsPasswordPlaintext);
+    }
+
     #endregion
 
     #region ListAsync — single version

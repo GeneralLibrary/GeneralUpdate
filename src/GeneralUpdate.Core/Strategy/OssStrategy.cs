@@ -371,10 +371,15 @@ public class OssStrategy : IStrategy
                         if (string.IsNullOrWhiteSpace(v.Url))
                             throw new InvalidOperationException(
                                 $"Oss version '{v.PacketName ?? v.Version}' has no download URL.");
-                        var zipName = $"{v.PacketName ?? v.Version}{Format.Zip.ToExtension()}";
+                        var format = FormatExtensions.FromExtension(v.Format, Format.Zip);
+                        var formatExtension = format.ToExtension();
+                        var zipName = FormatExtensions.NormalizeArchiveFileName(v.PacketName ?? v.Version, format);
+                        // OSS version files carry plaintext passwords (the developer packages the archives).
                         return new DownloadAsset(
                             Name: zipName, Url: v.Url, Size: 0,
-                            SHA256: v.Hash, Version: v.Version ?? "0.0.0");
+                            SHA256: v.Hash, Version: v.Version ?? "0.0.0",
+                            Format: formatExtension, Password: v.Password,
+                            IsPasswordPlaintext: true);
                     }).ToList();
             }
 
@@ -548,21 +553,24 @@ public class OssStrategy : IStrategy
     }
 
     /// <summary>
-    /// Decompresses all downloaded asset files (ZIP format).
+    /// Decompresses all downloaded asset files using each asset's own archive format
+    /// (server-sent; ".zip" for legacy version JSON files without a Format field).
     /// </summary>
     /// <param name="assets">The list of downloaded assets.</param>
     /// <param name="targetPath">The target path for decompression.</param>
     /// <param name="encoding">The character encoding to use during decompression.</param>
     /// <remarks>
-    /// Iterates through the asset list and performs ZIP decompression for each asset.
-    /// Deletes the original ZIP files after decompression completes.
+    /// Iterates through the asset list and performs per-asset decompression. Passwords are
+    /// honored only for formats with encrypted-read capability (ZIP/7Z/RAR) and ignored
+    /// otherwise. Deletes the original archive files after decompression completes.
     /// </remarks>
     private static void DecompressAssets(List<DownloadAsset> assets, string targetPath, Encoding encoding)
     {
         foreach (var asset in assets)
         {
+            var format = FormatExtensions.FromExtension(asset.Format, Format.Zip);
             var zipFilePath = Path.Combine(targetPath, asset.Name);
-            CompressProvider.Decompress(Format.Zip, zipFilePath, targetPath, encoding);
+            CompressProvider.Decompress(format, zipFilePath, targetPath, encoding, asset.Password);
 
             if (!File.Exists(zipFilePath)) continue;
             File.SetAttributes(zipFilePath, FileAttributes.Normal);

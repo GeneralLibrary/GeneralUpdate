@@ -35,8 +35,18 @@ public sealed class PushDownloadSource : IDownloadSource
             throw new JsonException("The push packet contains invalid record, size or package type values.");
 
         var name = string.IsNullOrWhiteSpace(packet.Name) ? packet.Version! : packet.Name!;
-        if (name.EndsWith(Format.Zip.ToExtension(), StringComparison.OrdinalIgnoreCase))
+        // Strip any known archive extension from the package name (older servers always sent zip;
+        // the Format field is authoritative when present).
+        if (!string.IsNullOrWhiteSpace(packet.Format) && FormatExtensions.TryFromExtension(packet.Format, out var pushFormat))
+        {
+            var extension = pushFormat.ToExtension();
+            if (name.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+                name = name.Substring(0, name.Length - extension.Length);
+        }
+        else if (name.EndsWith(Format.Zip.ToExtension(), StringComparison.OrdinalIgnoreCase))
+        {
             name = name.Substring(0, name.Length - Format.Zip.ToExtension().Length);
+        }
         if (string.IsNullOrWhiteSpace(name) || name == "." || name == ".." ||
             name.IndexOf('/') >= 0 || name.IndexOf('\\') >= 0 ||
             name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
@@ -55,7 +65,9 @@ public sealed class PushDownloadSource : IDownloadSource
             IsForcibly: packet.IsForcibly == true,
             IsFreeze: packet.IsFreeze == true,
             RecordId: packet.RecordId ?? 0,
-            AppType: packet.AppType);
+            AppType: packet.AppType,
+            Format: packet.Format,
+            Password: packet.Password);
     }
 
     public Task<DownloadSourceResult> ListAsync(CancellationToken token = default)

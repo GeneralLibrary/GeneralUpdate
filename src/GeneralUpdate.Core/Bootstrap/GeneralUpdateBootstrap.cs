@@ -625,11 +625,7 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
     private static Format ParseFormat(string? compressFormat)
     {
         if (string.IsNullOrWhiteSpace(compressFormat)) return Format.Zip;
-        return compressFormat switch
-        {
-            ".zip" => Format.Zip,
-            _ => Format.Zip
-        };
+        return FormatExtensions.FromExtension(compressFormat, Format.Zip);
     }
 
     private void InitBlackPolicy()

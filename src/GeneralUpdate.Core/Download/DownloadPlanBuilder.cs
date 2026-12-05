@@ -252,7 +252,9 @@ public static class DownloadPlanBuilder
                             FallbackFullName = match.Name,
                             FallbackFullUrl = match.Url,
                             FallbackFullHash = match.SHA256,
-                            FallbackFullVersion = match.Version
+                            FallbackFullVersion = match.Version,
+                            FallbackFullPassword = match.Password,
+                            FallbackFullFormat = match.Format
                         };
                     }
                     return chain;
