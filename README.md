@@ -97,64 +97,6 @@ Special thanks to the authors of the following open source projects for contribu
 | 🩺 `generalupdate-troubleshoot` | `/generalupdate-troubleshoot` | 50+ known issues diagnosis |
 
 
-## Durable update reports (opt-in)
-
-The default `HttpUpdateReporter` remains best-effort. Hosts that need durable reporting
-can create and register a `PersistentUpdateReporter`, and must replay it on every
-application start (and periodically when connectivity returns):
-
-```csharp
-var sender = new HttpUpdateReporter(httpClient, reportUrl);
-var reporter = new PersistentUpdateReporter(queueDirectory, sender);
-await reporter.ReplayAsync(cancellationToken); // handle and log failures; retry later
-bootstrap.UpdateReporter(reporter);
-```
-
-Use the same writable, local, private queue directory and endpoint across restarts and
-processes, and a separate directory for each endpoint/account. Configure authentication
-and register the reporter again in each reporting process, including the upgrade process;
-neither the URL nor credentials are stored in the queue. Queue
-files contain record IDs and statuses and should be protected and retained by the host.
-The host must arrange periodic retries and monitor disk usage, permissions and errors.
-`ReportAsync` writes before sending and throws if persistence or delivery fails;
-the built-in strategies catch and log reporter exceptions so the update continues.
-
-All statuses are queued to preserve their order, including success after failure.
-Delivery stops at the first unconfirmed report: HTTP success alone is insufficient;
-the response must also have `code: 200` and `body: true`. This is **at-least-once**,
-not exactly-once: a crash or lost response after server acceptance can resend a report,
-and the current server may count a repeated failure again. Safe deduplication requires
-a server-supported event ID/idempotency contract. Ordering applies only to reporters
-sharing this queue, not old clients or independent queues. A report is durable once its
-queue file has been flushed and published; failure before that point cannot be recovered.
-Storage and filesystem durability depend on the host's filesystem and hardware.
-Any future server idempotency fields remain disabled by default. Enable them only after
-trusted capability negotiation or explicit operator confirmation that the target service
-supports the contract; a successful response is not proof because older servers may ignore
-unknown fields. The queue's local file order is not a server sequence or a causal order,
-and its file numbering can restart after the queue drains.
-
-
-## Package archive formats & passwords (v11)
-
-Update packages use [GeneralZip](https://github.com/GeneralLibrary/GeneralZip) — all of its
-formats are accepted end-to-end: zip, 7z, rar, tar, tar.gz, tar.bz2, gz, bz2, xz, zst, lz4,
-br, cpio, iso, cab. The server-sent per-package `format` field drives download naming and
-extraction; the bootstrap `Option.Format` is only the fallback for older servers.
-
-Support matrix:
-- **Managed formats** (zip/tar family/gz/bz2/cpio): available on every target framework.
-- **Native formats** (7z/rar/xz/zst/lz4/br/bzip2-write): require the bundled `generalzip_native`
-  runtime library, which is resolved automatically on modern .NET with a RID-specific publish.
-  On netstandard2.0/netfx consumers there is no runtimes graph — verify native loading before
-  using these formats there.
-- **Read-only formats** (rar/iso/cab) cannot be used to create packages; single-entry codecs
-  (gz/bz2/xz/zst/lz4/br) accept only a single-file source.
-- **Encrypted packages**: only zip (WinZip AES-256) and 7z honor passwords; other formats skip
-  the password. The version API returns the password encrypted (AES-256-GCM under an
-  AppKey-derived key); decryption requires **net8.0+** (no `AesGcm` on netstandard2.0).
-- Path-traversal ("zip slip") protection is built into GeneralZip's entry path resolver.
-
 ## 🙏 Thanks
 
 <div align="center">
