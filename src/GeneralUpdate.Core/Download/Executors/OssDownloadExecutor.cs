@@ -87,22 +87,34 @@ public class OssDownloadExecutor : IDownloadExecutor
             using var fs = new FileStream(destPath, FileMode.Create);
             using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
 
+            // An inactivity timeout (the shared client's timeout) guards the body read:
+            // ResponseHeadersRead leaves a half-open connection outside HttpClient's
+            // header timeout, so without it the stream could block forever.
             var (downloaded, elapsed) = await HttpDownloadExecutor.StreamDownloadAsync(
-                stream, fs, total, 0, destPath, progress, sw, token, asset.VersionContext).ConfigureAwait(false);
+                stream, fs, total, 0, destPath, progress, sw, token, asset.VersionContext,
+                _client.Timeout).ConfigureAwait(false);
+
+            if (total > 0 && downloaded != total)
+                throw new IOException($"Truncated download for '{asset.Name}': expected {total} bytes but received {downloaded}.");
 
             progress?.Report(new DownloadProgress(
                 Path.GetFileName(destPath), downloaded, total > 0 ? total : null, 100,
                 DownloadStatus.Completed, asset.VersionContext));
             return new DownloadResult(asset, destPath, downloaded, elapsed, 0, true, null);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
         {
-            GeneralTracer.Error($"OssDownloadExecutor: download failed '{asset.Url}' -> '{destPath}' after {sw.Elapsed}. {ex.Message}", ex);
+            var effective = ex is TaskCanceledException && !token.IsCancellationRequested
+                ? new TimeoutException($"Download of '{asset.Name}' timed out without data.", ex)
+                : ex;
+            GeneralTracer.Error($"OssDownloadExecutor: download failed '{asset.Url}' -> '{destPath}' after {sw.Elapsed}. {effective.Message}", effective);
             sw.Stop();
-            return new DownloadResult(asset, destPath, 0, sw.Elapsed, 0, false, ex.Message)
+            return new DownloadResult(asset, destPath, 0, sw.Elapsed, 0, false, effective.Message)
             {
-                Error = ex,
-                FailureCategory = Reporting.FailureCategory.Download
+                Error = effective,
+                FailureCategory = effective is TimeoutException
+                    ? Reporting.FailureCategory.Timeout
+                    : Reporting.FailureCategory.Download
             };
         }
     }
