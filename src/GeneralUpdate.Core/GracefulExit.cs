@@ -37,7 +37,24 @@ public static class GracefulExit
             await Task.Delay(timeoutMs).ConfigureAwait(false);
         }
         if (!process.HasExited)
-            process.Kill(); // Last resort
+        {
+            try
+            {
+                process.Kill(); // Last resort
+                // Kill is asynchronous on Windows: wait briefly so the released file
+                // handles are actually closed before the caller starts overwriting files.
+                process.WaitForExit(timeoutMs);
+            }
+            catch (InvalidOperationException)
+            {
+                // The process exited between HasExited and Kill/WaitForExit — that is
+                // the desired outcome, so ignore the race.
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // Already gone / access race — nothing else to do.
+            }
+        }
     }
 
     /// <summary>Exit the current process gracefully.</summary>

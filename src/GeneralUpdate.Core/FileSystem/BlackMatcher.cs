@@ -90,10 +90,12 @@ public class BlackMatcher : IBlackMatcher
     /// Determines whether the specified directory name should be skipped (i.e., not entered during traversal).
     /// </summary>
     /// <param name="directoryName">The directory name.</param>
-    /// <returns><c>true</c> if the directory name matches any skip rule; otherwise, <c>false</c>.</returns>
+    /// <returns><c>true</c> if the directory name matches any skip rule; otherwise <c>false</c>.</returns>
     /// <remarks>
-    /// Uses case-insensitive substring containment matching (<c>string.IndexOf</c>) for evaluation.
-    /// The directory is considered skippable if its name contains any string from the <c>Directories</c> list.
+    /// A pattern ending in '-' is treated as a prefix (e.g. "backup-" matches
+    /// "backup-20260101"); any other pattern is an exact name match (e.g. "fail"
+    /// does NOT match "failover" or "app-fail-data"). This prevents business
+    /// directories from being silently excluded from backups and patching.
     /// </remarks>
     public bool ShouldSkipDirectory(string directoryOrPath)
     {
@@ -102,8 +104,19 @@ public class BlackMatcher : IBlackMatcher
         var dirName = Path.GetFileName(directoryOrPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         if (string.IsNullOrEmpty(dirName)) return false;
 
-        return _config.Directories?.Any(d =>
-            dirName.StartsWith(d, StringComparison.OrdinalIgnoreCase)) == true;
+        return _config.Directories?.Any(d => MatchesSkipRule(dirName, d)) == true;
+    }
+
+    /// <summary>
+    /// Shared directory skip rule used by every enumeration/backup site: a trailing '-'
+    /// denotes a prefix rule, anything else is an exact (case-insensitive) name match.
+    /// </summary>
+    public static bool MatchesSkipRule(string directoryName, string pattern)
+    {
+        if (string.IsNullOrEmpty(directoryName) || string.IsNullOrEmpty(pattern)) return false;
+        return pattern.EndsWith("-", StringComparison.Ordinal)
+            ? directoryName.StartsWith(pattern, StringComparison.OrdinalIgnoreCase)
+            : directoryName.Equals(pattern, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
