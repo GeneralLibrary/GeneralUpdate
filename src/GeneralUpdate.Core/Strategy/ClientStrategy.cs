@@ -852,7 +852,7 @@ public class ClientStrategy : IStrategy
 
         _configInfo.ProcessContract = JsonSerializer.Serialize(processInfo,
             ProcessContractJsonContext.Default.ProcessContract);
-        await (ProcessContractProvider ?? new EncryptedFileProcessContractProvider()).SendAsync(processInfo).ConfigureAwait(false);
+        await (ProcessContractProvider ?? EncryptedFileProcessContractProvider.CreateForInstall(_configInfo.InstallPath)).SendAsync(processInfo).ConfigureAwait(false);
         HasPreparedClientUpdate = true;
         GeneralTracer.Info("ClientStrategy: ProcessContract sent with MainApp versions only.");
     }
@@ -1035,7 +1035,9 @@ public class ClientStrategy : IStrategy
     /// </remarks>
     private bool CheckFail(string version)
     {
-        var fail = Environments.GetEnvironmentVariable("UpgradeFail");
+        // Scope the failed-version marker to this installation so another product
+        // (or another poll that consumed the old machine-wide file) cannot clear it.
+        var fail = Environments.GetEnvironmentVariable("UpgradeFail", _configInfo?.InstallPath);
         if (string.IsNullOrEmpty(fail) || string.IsNullOrEmpty(version))
             return false;
         if (!Semver.TryParse(fail, out var failVersion) ||
