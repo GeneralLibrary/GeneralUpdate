@@ -48,12 +48,19 @@ namespace GeneralUpdate.Core.Strategy
     /// After all versions have been processed, the temporary directory is cleaned up and <see cref="OnExecuteCompleteAsync"/> is called.
     /// </para>
     /// </remarks>
-    public abstract class AbstractStrategy : IStrategy
+    public abstract class AbstractStrategy : IStrategy, ICancellableWorkflow
     {
         private const string Patchs = "patchs";
 
         /// <summary>Guard against re-entrant <see cref="ExecuteAsync"/> calls.</summary>
         private int _executing;
+
+        /// <summary>
+        /// Cancellation token observed between versions (the apply middleware itself
+        /// is currently synchronous). A cancellation request aborts the remaining
+        /// version chain instead of being treated as a per-version apply failure.
+        /// </summary>
+        public CancellationToken CancellationToken { get; set; } = CancellationToken.None;
 
         /// <summary>Tracks whether at least one version was applied successfully in the current batch.</summary>
         private bool _appliedAnyVersion;
@@ -183,6 +190,8 @@ namespace GeneralUpdate.Core.Strategy
 
                 foreach (var version in _configinfo.UpdateVersions)
                 {
+                    CancellationToken.ThrowIfCancellationRequested();
+
                     // When a previous chain package fell back to a full package,
                     // the application is already at or beyond that full version.
                     // Skip any remaining chain packages whose version is ≤ the
@@ -274,6 +283,10 @@ namespace GeneralUpdate.Core.Strategy
                                 fallbackEffectiveVersion = ffv;
                             }
                         }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
                         catch (Exception fallbackEx)
                         {
                             // Fallback itself failed (e.g. missing full zip, decompression error).
@@ -286,10 +299,16 @@ namespace GeneralUpdate.Core.Strategy
                             _failureRecordId = version.RecordId;
                             _failureCategory = failureCategory;
                             HandleExecuteException(fallbackEx);
-                            // Only rollback when NO version has succeeded yet in this batch.
-                            if (!_appliedAnyVersion)
-                                if (!TryRollback(version.RecordId)) rollbackFailures.Add(version.RecordId);
+                            // The backup is a pre-batch snapshot of the whole install:
+                            // roll back to that known-good state on ANY version failure,
+                            // even after earlier versions succeeded, to avoid a mixed build.
+                            if (!TryRollback(version.RecordId)) rollbackFailures.Add(version.RecordId);
                         }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Cancellation is not an apply failure — abort the remaining chain.
+                        throw;
                     }
                     catch (Exception e)
                     {
@@ -299,12 +318,9 @@ namespace GeneralUpdate.Core.Strategy
                         _failureRecordId = version.RecordId;
                         _failureCategory = failureCategory;
                         HandleExecuteException(e);
-                        // Only rollback when NO version has succeeded yet in this batch.
-                        // If a previous version was already applied successfully,
-                        // rolling back would undo valid work and leave the app in
-                        // a downgraded state across version boundaries.
-                        if (!_appliedAnyVersion)
-                            if (!TryRollback(version.RecordId)) rollbackFailures.Add(version.RecordId);
+                        // Restore the pre-batch snapshot regardless of how many versions
+                        // already succeeded; otherwise the app would start half-updated.
+                        if (!TryRollback(version.RecordId)) rollbackFailures.Add(version.RecordId);
                     }
                     finally
                     {
@@ -350,6 +366,12 @@ namespace GeneralUpdate.Core.Strategy
 
                 TryCleanTempPath();
                 await OnExecuteCompleteAsync();
+            }
+            catch (OperationCanceledException)
+            {
+                AllPackagesSucceeded = false;
+                GeneralTracer.Info("AbstractStrategy.ExecuteAsync: update cancelled.");
+                throw;
             }
             catch (Exception e)
             {

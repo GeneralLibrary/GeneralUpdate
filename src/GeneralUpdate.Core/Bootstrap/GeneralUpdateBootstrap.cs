@@ -168,9 +168,17 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
 
             ConfigureStrategy(roleStrategy);
 
+            // Set the token before Create() so composed OS strategies inherit it.
+            if (roleStrategy is Strategy.ICancellableWorkflow cancellable)
+                cancellable.CancellationToken = token;
+
             roleStrategy.Create(_configInfo);
 
             await roleStrategy.ExecuteAsync();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            GeneralTracer.Info("LaunchWithStrategy: update cancelled by caller.");
         }
         catch (Exception ex)
         {
@@ -516,7 +524,11 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
     /// </summary>
     private async Task<GeneralUpdateBootstrap> LaunchSilentAsync()
     {
-        GeneralTracer.Info("GeneralUpdateBootstrap: starting silent update mode.");
+        GeneralTracer.Info("GeneralUpdateBootstrap: starting silent mode.");
+
+        // Silent mode also owns a CTS so Cancel() stops the background poll/update work.
+        _cts = new CancellationTokenSource();
+        var token = _cts.Token;
 
         ApplyRuntimeOptions();
 
@@ -529,7 +541,10 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
         var authProvider = ResolveExtension<Security.IHttpAuthProvider>();
         if (authProvider != null) Network.VersionService.SetDefaultAuthProvider(authProvider);
 
-        var strategy = new ClientStrategy();
+        var strategy = new ClientStrategy
+        {
+            CancellationToken = token
+        };
         ConfigureStrategy(strategy);
 
         strategy.LaunchAfterPrepare = false;
