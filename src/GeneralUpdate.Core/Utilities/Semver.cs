@@ -114,7 +114,11 @@ public static class Semver
             if (!int.TryParse(match4.Groups[1].Value, out var m1)) return null;
             if (!int.TryParse(match4.Groups[2].Value, out var m2)) return null;
             if (!int.TryParse(match4.Groups[3].Value, out var m3)) return null;
-            return $"{m1}.{m2}.{m3}";
+            if (!int.TryParse(match4.Groups[4].Value, out var m4)) return null;
+            // Preserve the 4th (revision) segment: Windows-style versions such as
+            // "1.0.0.5" must not collapse onto "1.0.0" or comparisons would treat
+            // different revisions as equal.
+            return m4 == 0 ? $"{m1}.{m2}.{m3}" : $"{m1}.{m2}.{m3}.{m4}";
         }
 
         if (!SemverRegex.IsMatch(trimmed)) return null;
@@ -134,6 +138,19 @@ public static class Semver
     private static bool TryParseCore(string version, out SemVersion result)
     {
         result = default;
+        // A legacy 4-part version (already normalized, e.g. "1.0.0.5") carries a
+        // revision segment that the SemVer regex cannot match.
+        var match4 = Legacy4PartRegex.Match(version);
+        if (match4.Success)
+        {
+            if (!int.TryParse(match4.Groups[1].Value, out var r1)) return false;
+            if (!int.TryParse(match4.Groups[2].Value, out var r2)) return false;
+            if (!int.TryParse(match4.Groups[3].Value, out var r3)) return false;
+            if (!int.TryParse(match4.Groups[4].Value, out var r4)) return false;
+            result = new SemVersion(r1, r2, r3, r4, string.Empty, string.Empty);
+            return true;
+        }
+
         var match = SemverRegex.Match(version);
         if (!match.Success) return false;
 
@@ -143,7 +160,7 @@ public static class Semver
         var preRelease = match.Groups[4].Success ? match.Groups[4].Value.TrimStart('-') : string.Empty;
         var build = match.Groups[5].Success ? match.Groups[5].Value.TrimStart('+') : string.Empty;
 
-        result = new SemVersion(major, minor, patch, preRelease, build);
+        result = new SemVersion(major, minor, patch, 0, preRelease, build);
         return true;
     }
 
@@ -228,6 +245,12 @@ public readonly struct SemVersion : IComparable<SemVersion>, IEquatable<SemVersi
     /// <summary>Patch version component (PATCH in MAJOR.MINOR.PATCH).</summary>
     public int Patch { get; }
 
+    /// <summary>
+    /// Fourth (revision) component of a legacy 4-part version (e.g. "5" in "1.0.0.5"),
+    /// or 0 for pure SemVer versions. Compared after <see cref="Patch"/>.
+    /// </summary>
+    public int Revision { get; }
+
     /// <summary>Pre-release identifier (e.g., "beta.1"), or <see cref="string.Empty"/>.</summary>
     public string PreRelease { get; }
 
@@ -238,11 +261,12 @@ public readonly struct SemVersion : IComparable<SemVersion>, IEquatable<SemVersi
     /// Initializes a new <see cref="SemVersion"/>.
     /// All parameters should be validated before construction — use <see cref="Semver.TryParse"/>.
     /// </summary>
-    internal SemVersion(int major, int minor, int patch, string preRelease, string build)
+    internal SemVersion(int major, int minor, int patch, int revision, string preRelease, string build)
     {
         Major = major;
         Minor = minor;
         Patch = patch;
+        Revision = revision;
         PreRelease = preRelease ?? string.Empty;
         Build = build ?? string.Empty;
     }
@@ -254,7 +278,8 @@ public readonly struct SemVersion : IComparable<SemVersion>, IEquatable<SemVersi
     public override string ToString()
     {
         var pre = string.IsNullOrEmpty(PreRelease) ? string.Empty : $"-{PreRelease}";
-        return $"{Major}.{Minor}.{Patch}{pre}";
+        var rev = Revision > 0 ? $".{Revision}" : string.Empty;
+        return $"{Major}.{Minor}.{Patch}{rev}{pre}";
     }
 
     #region IComparable
@@ -265,6 +290,7 @@ public readonly struct SemVersion : IComparable<SemVersion>, IEquatable<SemVersi
         if (Major != other.Major) return Major.CompareTo(other.Major);
         if (Minor != other.Minor) return Minor.CompareTo(other.Minor);
         if (Patch != other.Patch) return Patch.CompareTo(other.Patch);
+        if (Revision != other.Revision) return Revision.CompareTo(other.Revision);
 
         var aHasPre = !string.IsNullOrEmpty(PreRelease);
         var bHasPre = !string.IsNullOrEmpty(other.PreRelease);
@@ -283,6 +309,7 @@ public readonly struct SemVersion : IComparable<SemVersion>, IEquatable<SemVersi
         return Major == other.Major
             && Minor == other.Minor
             && Patch == other.Patch
+            && Revision == other.Revision
             && string.Equals(PreRelease, other.PreRelease, StringComparison.Ordinal);
         // Build metadata is ignored per SemVer 2.0 spec §10
     }
@@ -302,6 +329,7 @@ public readonly struct SemVersion : IComparable<SemVersion>, IEquatable<SemVersi
             hash = hash * 31 + Major.GetHashCode();
             hash = hash * 31 + Minor.GetHashCode();
             hash = hash * 31 + Patch.GetHashCode();
+            hash = hash * 31 + Revision.GetHashCode();
             hash = hash * 31 + (PreRelease?.GetHashCode() ?? 0);
             return hash;
         }

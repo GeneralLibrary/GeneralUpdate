@@ -37,11 +37,15 @@ namespace GeneralUpdate.Core.Silent;
 /// </remarks>
 public class SilentPollOrchestrator : IDisposable
 {
+    /// <summary>Lower bound for the effective poll interval, guarding against tight loops.</summary>
+    internal static readonly TimeSpan MinimumPollInterval = TimeSpan.FromSeconds(30);
+
     private readonly ClientStrategy _strategy;
     private readonly UpdateContext _configInfo;
     private readonly SilentOptions _options;
     private CancellationTokenSource? _cts;
     private Task? _pollingTask;
+    private int _started;
     private int _prepared;
     private int _updaterStarted;
 
@@ -66,11 +70,20 @@ public class SilentPollOrchestrator : IDisposable
     /// <summary>
     /// Starts the silent polling orchestrator. Registers the <see cref="AppDomain.ProcessExit"/>
     /// handler and launches the background polling loop. Returns immediately.
+    /// Idempotent: repeated calls reuse the first loop instead of starting parallel ones.
     /// </summary>
     /// <returns>A task representing the start operation.</returns>
     public Task StartAsync()
     {
         GeneralTracer.Info($"SilentPollOrchestrator: starting. PollInterval={_options.PollInterval.TotalMinutes}min");
+
+        // Idempotency: a second StartAsync must not spawn a second polling loop — two
+        // concurrent workflows would race on the same temp directory and IPC file.
+        if (Interlocked.CompareExchange(ref _started, 1, 0) == 1)
+        {
+            GeneralTracer.Warn("SilentPollOrchestrator: StartAsync called again; keeping the existing polling loop.");
+            return Task.CompletedTask;
+        }
 
         _strategy.Create(_configInfo);
 
@@ -138,7 +151,15 @@ public class SilentPollOrchestrator : IDisposable
 
             if (Volatile.Read(ref _prepared) == 1) break;
 
-            try { await Task.Delay(_options.PollInterval, token).ConfigureAwait(false); }
+            // Clamp to a positive floor: a zero/negative interval would tight-loop
+            // the version API and pin a CPU core.
+            var interval = _options.PollInterval;
+            if (interval < MinimumPollInterval)
+            {
+                GeneralTracer.Warn($"SilentPollOrchestrator: poll interval {interval} is below the {MinimumPollInterval.TotalSeconds}s minimum; clamping.");
+                interval = MinimumPollInterval;
+            }
+            try { await Task.Delay(interval, token).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
         }
     }

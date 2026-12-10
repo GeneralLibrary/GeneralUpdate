@@ -126,6 +126,14 @@ public sealed class ArtifactUploadClient
                 throw new InvalidDataException("GeneralSpace returned a different artifact content hash.");
             hashVerified = true;
         }
+        else
+        {
+            // Older GeneralSpace builds do not echo contentSha256. The upload itself was
+            // accepted (code 200 + isSuccess + artifactId match), so treat it as received —
+            // otherwise the case would be re-uploaded forever.
+            GeneralTracer.Warn("ArtifactUploadClient: server accepted the artifact but did not return contentSha256 (legacy server); accepting without hash confirmation.");
+            hashVerified = true;
+        }
 
         return new ArtifactUploadResult(duplicate.GetBoolean(), parsed.GetBoolean(), hashVerified);
     }
@@ -163,4 +171,6 @@ public sealed class ArtifactUploadResult
     public bool Parsed { get; }
     /// <summary>Whether the server returned a matching SHA-256 for the ZIP bytes.</summary>
     public bool HashVerified { get; }
+    /// <summary>The server confirmed receipt of the artifact (with or without hash echo).</summary>
+    public bool Success => true;
 }

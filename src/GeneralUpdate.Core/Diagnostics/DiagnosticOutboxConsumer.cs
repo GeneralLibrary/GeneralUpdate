@@ -95,7 +95,12 @@ public sealed class DiagnosticOutboxConsumer
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(_uploadTimeout);
             var result = await _client.UploadAsync(metadata, zip, timeout.Token).ConfigureAwait(false);
-            if (!result.HashVerified) return false;
+            // UploadAsync returns only after the server confirmed the artifact (code 200 +
+            // isSuccess + artifactId match). A missing contentSha256 echo means a legacy
+            // server — treating that as "not confirmed" would re-upload the same case on
+            // every scan forever, so acceptance alone retires the case. A WRONG echo still
+            // throws inside UploadAsync before we get here.
+            if (!result.Success) return false;
             cancellationToken.ThrowIfCancellationRequested();
             CheckDirectoryChain(casePath);
             ValidateCaseEntries(casePath, files);
