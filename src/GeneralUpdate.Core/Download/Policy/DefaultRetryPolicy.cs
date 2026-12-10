@@ -110,42 +110,54 @@ public class DefaultRetryPolicy : IDownloadPolicy
     /// Determines whether the specified exception is retryable.
     /// </summary>
     /// <param name="ex">The exception to examine.</param>
-    /// <returns>True if the exception is of a retryable type (timeout, network I/O, 5xx server error); otherwise false.</returns>
+    /// <returns>True if the exception is of a retryable type (timeout, transport I/O error,
+    /// 408/429/5xx HTTP status, checksum mismatch); otherwise false.</returns>
     /// <remarks>
     /// <para>The following exceptions are considered retryable:</para>
     /// <list type="bullet">
     ///   <item><c>TaskCanceledException</c> — Task was cancelled (typically caused by a timeout).</item>
     ///   <item><c>TimeoutException</c> — Operation timed out.</item>
-    ///   <item><c>IOException</c> — Network I/O error.</item>
-    ///   <item><c>HttpRequestException</c> with a message containing "timeout", "500", "502", "503", or "504".</item>
+    ///   <item><c>System.IO.IOException</c> — Network/disk I/O error.</item>
+    ///   <item><c>HttpRequestException</c> with no status (connection-level failure), 408, 429 or 5xx status.</item>
+    ///   <item><c>InvalidDataException</c> — checksum/length verification failed; a fresh full download may recover it.</item>
     /// </list>
     /// <para>The following exceptions are NOT considered retryable:</para>
     /// <list type="bullet">
     ///   <item><c>OperationCanceledException</c> — User-initiated cancellation.</item>
-    ///   <item>4xx client errors (when thrown as <c>HttpRequestException</c>, they will not match the retryable conditions above).</item>
+    ///   <item>Other 4xx client errors.</item>
     /// </list>
     /// </remarks>
-    private static bool IsRetryable(Exception ex)
+    internal static bool IsRetryable(Exception ex)
     {
         // TaskCanceledException derives from OperationCanceledException,
         // so check it first — timeouts should be retryable.
         if (ex is TaskCanceledException or TimeoutException) return true;
         if (ex is OperationCanceledException) return false;
-        if (ex is IOException) return true;
+        if (ex is IOException or InvalidDataException) return true;
         if (ex is HttpRequestException hre)
         {
 #if NET5_0_OR_GREATER
             var statusCode = hre.StatusCode;
             if (statusCode.HasValue)
-                return statusCode.Value == System.Net.HttpStatusCode.InternalServerError
-                    || statusCode.Value == System.Net.HttpStatusCode.BadGateway
-                    || statusCode.Value == System.Net.HttpStatusCode.ServiceUnavailable
-                    || statusCode.Value == System.Net.HttpStatusCode.GatewayTimeout;
+            {
+                var code = (int)statusCode.Value;
+                // 408 Request Timeout, 429 Too Many Requests and every 5xx are transient.
+                return code == 408 || code == 429 || code >= 500;
+            }
 #endif
+            // No status code: the request never reached an HTTP response (connection reset,
+            // DNS failure, TLS handshake error). The SocketException/IOException is usually
+            // wrapped in the InnerException chain.
+            for (var inner = ex.InnerException; inner != null; inner = inner.InnerException)
+            {
+                if (inner is System.Net.Sockets.SocketException or IOException) return true;
+            }
+
             var s = hre.Message ?? "";
             return s.Contains("timeout", StringComparison.OrdinalIgnoreCase)
                 || s.Contains("timed out", StringComparison.OrdinalIgnoreCase)
-                || Regex.IsMatch(s, @"\b(500|502|503|504)\b(?![\d./])");
+                || s.Contains("connection", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch(s, @"\b(408|429|500|502|503|504)\b(?![\d./])");
         }
         return false;
     }
