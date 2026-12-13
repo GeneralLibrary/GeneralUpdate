@@ -250,47 +250,59 @@ public sealed class DurableUpdateAttemptStore
             return action();
     }
 
+    private const string LockFileName = ".journal.lock";
+
+    /// <summary>
+    /// Acquires the cross-process journal lock. A named <see cref="Mutex"/> was used
+    /// previously, but named mutexes on Unix are process-local only (.NET), so the
+    /// lock silently did not serialize concurrent recoveries on Linux/macOS and was
+    /// also scoped per Windows session without a "Global\" prefix. An exclusive
+    /// <see cref="FileStream"/> lock is enforced by every OS and survives process
+    /// termination (the OS closes the handle).
+    /// </summary>
     private static IDisposable AcquireLock(string installPath)
     {
-        var lockIdentity = Path.GetFullPath(installPath).ToUpperInvariant();
-        byte[] hash;
-        using (var sha = SHA256.Create())
-            hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(lockIdentity));
-        var mutexName = "GeneralUpdate_Attempt_" + BitConverter.ToString(hash).Replace("-", string.Empty);
-        var mutex = new Mutex(false, mutexName);
-        try
+        // Keep the lock file in the backup root rather than inside the .attempts
+        // journal directory: retention-only callers must not create .attempts when
+        // no attempt has ever existed (it is treated as metadata to preserve).
+        var directory = Path.Combine(Path.GetFullPath(installPath),
+            GeneralUpdate.Core.FileSystem.StorageManager.BackupRootDirectory);
+        Directory.CreateDirectory(directory);
+        var lockPath = Path.Combine(directory, LockFileName);
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (true)
         {
+            FileStream? stream = null;
             try
             {
-                if (!mutex.WaitOne(TimeSpan.FromSeconds(5)))
-                    throw new TimeoutException("Timed out waiting for the update-attempt journal lock.");
+                stream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                return new FileLock(stream);
             }
-            catch (AbandonedMutexException)
+            catch (IOException)
             {
-                // The OS releases a named mutex when its owner process exits.
+                stream?.Dispose();
+                if (DateTime.UtcNow >= deadline)
+                    throw new TimeoutException("Timed out waiting for the update-attempt journal lock.");
+                Thread.Sleep(10);
             }
-            return new MutexLock(mutex);
-        }
-        catch
-        {
-            mutex.Dispose();
-            throw;
         }
     }
 
-    private sealed class MutexLock : IDisposable
+    private sealed class FileLock : IDisposable
     {
-        private readonly Mutex _mutex;
+        private FileStream? _stream;
         private bool _disposed;
 
-        public MutexLock(Mutex mutex) => _mutex = mutex;
+        public FileLock(FileStream stream) => _stream = stream;
 
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            try { _mutex.ReleaseMutex(); }
-            finally { _mutex.Dispose(); }
+            // Disposing/closing the handle releases the OS lock on every platform.
+            _stream?.Dispose();
+            _stream = null;
         }
     }
 

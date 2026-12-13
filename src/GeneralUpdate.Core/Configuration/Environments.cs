@@ -24,30 +24,49 @@ public static class Environments
     /// </summary>
     private static readonly char[] KeyAllowedChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.".ToCharArray();
 
-    private static string IpcDir
-    {
-        get
-        {
-            var dir = Path.Combine(Path.GetTempPath(), "GeneralUpdate", "ipc");
-            Directory.CreateDirectory(dir);
-            return dir;
-        }
-    }
+    private static string IpcDir(string? scope)
+        => string.IsNullOrWhiteSpace(scope)
+            ? IpcScope.LegacyDirectory
+            : IpcScope.ForInstall(scope);
 
     public static void SetEnvironmentVariable(string key, string value)
+        => SetEnvironmentVariable(key, value, null);
+
+    /// <summary>
+    /// Writes a key/value IPC file in the directory scoped to <paramref name="installPath"/>,
+    /// isolating per-installation state (such as the failed-version marker) from
+    /// other products and copies on the same machine.
+    /// </summary>
+    public static void SetEnvironmentVariable(string key, string value, string? installPath)
     {
         ValidateKey(key);
-        var filePath = Path.Combine(IpcDir, $"{key}.enc");
+        var filePath = Path.Combine(IpcDir(installPath), $"{key}.enc");
         var plainBytes = Encoding.UTF8.GetBytes(value);
         IpcEncryption.EncryptToFile(plainBytes, filePath, _aesKey, _aesIV);
     }
 
     public static string GetEnvironmentVariable(string key)
+        => GetEnvironmentVariable(key, null);
+
+    /// <summary>
+    /// Reads and consumes a key/value IPC file from the installation-scoped directory.
+    /// </summary>
+    public static string GetEnvironmentVariable(string key, string? installPath)
     {
         ValidateKey(key);
-        var filePath = Path.Combine(Path.GetTempPath(), "GeneralUpdate", "ipc", $"{key}.enc");
-        var plainBytes = IpcEncryption.DecryptFromFile(filePath, _aesKey, _aesIV);
-        return plainBytes != null ? Encoding.UTF8.GetString(plainBytes) : string.Empty;
+        var scopedFile = Path.Combine(IpcDir(installPath), $"{key}.enc");
+        var plainBytes = IpcEncryption.DecryptFromFile(scopedFile, _aesKey, _aesIV);
+        if (plainBytes != null) return Encoding.UTF8.GetString(plainBytes);
+
+        // One-time migration from the legacy machine-wide location so existing
+        // markers are not stranded after an upgrade.
+        if (!string.IsNullOrWhiteSpace(installPath))
+        {
+            var legacyFile = Path.Combine(IpcScope.LegacyDirectory, $"{key}.enc");
+            var legacy = IpcEncryption.DecryptFromFile(legacyFile, _aesKey, _aesIV);
+            if (legacy != null) return Encoding.UTF8.GetString(legacy);
+        }
+        return string.Empty;
     }
 
     private static void ValidateKey(string key)

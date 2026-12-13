@@ -42,7 +42,23 @@ public class StartupHealthProcessTests : IDisposable
         var store = new StartupHealthStore(_root);
         var id = store.Begin(DateTimeOffset.UtcNow.AddSeconds(30));
         var host = new StartupHealthProcess(_root);
+        // A clean exit (code 0) inside the health window is now treated as healthy:
+        // launcher-style apps spawn the real UI/elevated process and exit. The probe's
+        // "exit" mode returns 0, so the attempt confirms rather than failing.
         using var child = host.Start(id, Probe("exit"));
+        Assert.Equal(StartupHealthStatus.Healthy, await host.WaitAsync(id, child));
+    }
+
+    [Fact]
+    public async Task NonZeroExit_without_confirmation_fails()
+    {
+        var store = new StartupHealthStore(_root);
+        var id = store.Begin(DateTimeOffset.UtcNow.AddSeconds(30));
+        var host = new StartupHealthProcess(_root);
+        // A crashed child ("business-ready" pointing at a missing file exits non-zero)
+        // still records ProcessExited.
+        var start = Probe("business-ready", Path.Combine(_root, "missing-file-for-crash"));
+        using var child = host.Start(id, start);
         Assert.Equal(StartupHealthStatus.ProcessExited, await host.WaitAsync(id, child));
     }
 

@@ -73,6 +73,14 @@ public sealed class StartupHealthProcess
             if (status != StartupHealthStatus.Pending) return status;
             if (process.HasExited)
             {
+                // A clean exit (code 0) within the health window is a terminal success for
+                // launcher-style apps (they spawn the real GUI/UAC-elevated process and
+                // leave) and for CLI tools. Only a non-zero exit counts as a crash.
+                if (process.ExitCode == 0)
+                {
+                    _store.ConfirmHealthy(attemptId);
+                    return _store.GetStatus(attemptId);
+                }
                 _store.ReportFailure(attemptId, StartupHealthStatus.ProcessExited);
                 return _store.GetStatus(attemptId);
             }
