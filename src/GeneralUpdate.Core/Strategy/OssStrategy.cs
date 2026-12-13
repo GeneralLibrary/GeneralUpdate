@@ -50,12 +50,15 @@ namespace GeneralUpdate.Core.Strategy;
 /// to the server.
 /// </para>
 /// </remarks>
-public class OssStrategy : IStrategy
+public class OssStrategy : IStrategy, ICancellableWorkflow
 {
     private readonly AppType _role;
     private UpdateContext? _configInfo;
     private readonly string _appPath = AppDomain.CurrentDomain.BaseDirectory;
     private const int DefaultTimeOut = 60;
+
+    /// <summary>Cancellation token propagated to OSS downloads.</summary>
+    public System.Threading.CancellationToken CancellationToken { get; set; } = System.Threading.CancellationToken.None;
 
     /// <summary>
     /// Initializes the Oss update strategy with the specified role.
@@ -249,7 +252,14 @@ public class OssStrategy : IStrategy
         foreach (var v in versions)
             GeneralTracer.Info($"  - {v.PacketName} v{v.Version} PubTime={v.PubTime:O}");
 
-        versions = versions.OrderByDescending(x => x.PubTime).ToList();
+        // Select by version number, not publish time: a republished older patch line
+        // can carry a later PubTime, and the upgrade side filters by version — picking
+        // anything other than the highest version risks "client wants update, upgrade
+        // finds 0 assets". Unparseable versions sort last; PubTime is only the tie-break.
+        versions = versions
+            .OrderByDescending(v => Utilities.Semver.TryParse(v.Version, out var sv) ? sv : (Utilities.SemVersion?)null)
+            .ThenByDescending(v => v.PubTime)
+            .ToList();
         var latest = versions.First();
         GeneralTracer.Info($"[OssClient] Latest: {latest.Version} (PubTime={latest.PubTime:O})");
 
@@ -359,7 +369,10 @@ public class OssStrategy : IStrategy
                 if (versions == null || versions.Count == 0)
                     throw new InvalidOperationException("No versions found in Oss configuration.");
 
-                assets = versions.OrderBy(v => v.PubTime)
+                // Order ascending by version (apply order), PubTime only as tie-break —
+                // same selection rule as the client side.
+                assets = versions.OrderBy(v => ParseSemVer(v.Version))
+                    .ThenBy(v => v.PubTime)
                     .Where(v =>
                     {
                         var sv = ParseSemVer(v.Version);
@@ -535,9 +548,11 @@ public class OssStrategy : IStrategy
     {
         var plan = new DownloadPlan(assets, false);
         var progress = Download.Progress.DownloadProgressReporter.CreateEventBridge();
+        Download.Abstractions.DownloadReport report;
         if (DownloadOrchestrator != null)
         {
-            await DownloadOrchestrator.ExecuteAsync(plan, targetPath, progress: progress).ConfigureAwait(false);
+            report = await DownloadOrchestrator.ExecuteAsync(plan, targetPath, progress: progress,
+                token: CancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -548,7 +563,20 @@ public class OssStrategy : IStrategy
             };
             var orchestrator = new DefaultDownloadOrchestrator(
                 Network.HttpClientProvider.Shared, options);
-            await orchestrator.ExecuteAsync(plan, targetPath, progress: progress).ConfigureAwait(false);
+            report = await orchestrator.ExecuteAsync(plan, targetPath, progress: progress,
+                token: CancellationToken).ConfigureAwait(false);
+        }
+
+        // Must not continue to decompression/manifest update when downloads failed:
+        // a missing archive is a silent no-op during extraction, which previously
+        // produced a "successful" update that did not change any files and then locked
+        // the manifest to the new version.
+        if (report.FailedCount > 0)
+        {
+            var details = string.Join(", ",
+                report.Results.Where(r => !r.Success).Select(r => $"{r.Asset.Name}: {r.ErrorMessage}"));
+            throw new InvalidOperationException(
+                $"{report.FailedCount} OSS package download(s) failed, aborting update. {details}");
         }
     }
 

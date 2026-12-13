@@ -57,6 +57,23 @@ public class HashMiddleware : IMiddleware
     {
         var path = context.Get<string>("ZipFilePath");
         var hash = context.Get<string>("Hash");
+
+        // No expected hash supplied (e.g. an OSS version record without Hash):
+        // skip verification instead of guaranteeing failure. The download stage
+        // still verifies whenever a hash is present there. Treat empty/whitespace
+        // the same as null.
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            // A missing package is never acceptable even without an expected hash:
+            // extraction would treat it as a silent no-op and report success while
+            // changing nothing (and block the chain→full fallback path).
+            if (string.IsNullOrWhiteSpace(path) || !System.IO.File.Exists(path))
+                throw new System.IO.FileNotFoundException("Update package not found for hash verification.", path);
+
+            GeneralTracer.Warn($"HashMiddleware.InvokeAsync: no expected hash for file={path}; skipping archive hash verification.");
+            return;
+        }
+
         GeneralTracer.Info($"HashMiddleware.InvokeAsync: verifying hash for file={path}, expectedHash={hash}");
         try
         {

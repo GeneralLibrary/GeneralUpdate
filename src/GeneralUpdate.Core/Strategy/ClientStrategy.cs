@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using GeneralUpdate.Core.Configuration;
 using GeneralUpdate.Core.Download;
@@ -63,10 +64,16 @@ namespace GeneralUpdate.Core.Strategy;
 /// to handle platform-related operations (file operations, process management, installation path determination, etc.).
 /// </para>
 /// </remarks>
-public class ClientStrategy : IStrategy
+public class ClientStrategy : IStrategy, ICancellableWorkflow
 {
     private UpdateContext? _configInfo;
     private IStrategy? _osStrategy;
+
+    /// <summary>
+    /// Cancellation token propagated to the version check, downloads and the
+    /// underlying OS apply pipeline. Defaults to <see cref="CancellationToken.None"/>.
+    /// </summary>
+    public CancellationToken CancellationToken { get; set; } = CancellationToken.None;
     private IStrategy? _customOsStrategy;
     private Func<UpdateInfoEventArgs, bool>? _updatePrecheck;
     private Download.Abstractions.IDownloadOrchestrator? _orchestrator;
@@ -253,6 +260,7 @@ public class ClientStrategy : IStrategy
         {
             if (_pendingDiffPipeline != null) abs.DiffPipeline = _pendingDiffPipeline;
             abs.Reporter = this.Reporter;
+            abs.CancellationToken = CancellationToken;
         }
     }
 
@@ -502,6 +510,25 @@ public class ClientStrategy : IStrategy
             localClientVersion,
             resolvedUpgradeVersion,
             _configInfo.MaxChainBeforeFallback);
+        // Scenario said an update is needed but the plan is empty. This happens when
+        // the local version string is unparseable: HasUpdate errs toward "update",
+        // while Build cannot filter any candidate. Continuing would stage nothing,
+        // launch the upgrade process with an empty contract and restart the app in a
+        // loop. Surface "no actionable update" and stop instead.
+        if (downloadPlan.Assets.Count == 0)
+        {
+            GeneralTracer.Warn(
+                "ClientStrategy: an update was detected but no applicable package could be selected (local version unparseable or incompatible plan); aborting to avoid an empty upgrade cycle.");
+            var noPlanResp = new VersionRespDTO
+            {
+                Code = 404,
+                Body = new List<VersionEntry>(),
+                Message = "Update detected but no applicable package for the local version."
+            };
+            EventManager.Instance.Dispatch(this, new UpdateInfoEventArgs(noPlanResp));
+            return;
+        }
+
         _configInfo.LastVersion = downloadPlan.Assets.LastOrDefault()?.Version;
         GeneralTracer.Info($"ClientStrategy: Scenario={scenario}, AssetCount={downloadPlan.Assets.Count}");
 
@@ -640,7 +667,8 @@ public class ClientStrategy : IStrategy
             var progress = Download.Progress.DownloadProgressReporter.CreateEventBridge();
             if (_orchestrator != null)
             {
-                return await _orchestrator.ExecuteAsync(plan, _configInfo.TempPath, progress: progress).ConfigureAwait(false);
+                return await _orchestrator.ExecuteAsync(plan, _configInfo.TempPath, progress: progress,
+                    token: CancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -648,7 +676,8 @@ public class ClientStrategy : IStrategy
                 var orchestrator = new Download.Orchestrators.DefaultDownloadOrchestrator(
                     httpClient, orchOptions, _customDownloadPolicy,
                     _customDownloadExecutor, _customDownloadPipelineFactory);
-                return await orchestrator.ExecuteAsync(plan, _configInfo.TempPath, progress: progress).ConfigureAwait(false);
+                return await orchestrator.ExecuteAsync(plan, _configInfo.TempPath, progress: progress,
+                    token: CancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -754,6 +783,11 @@ public class ClientStrategy : IStrategy
                     break;
 
                 case UpdateScenario.MainOnly:
+                    if (cVersions.Count == 0)
+                    {
+                        GeneralTracer.Warn("ClientStrategy: MainOnly scenario produced no Client packages; skipping IPC and upgrade launch.");
+                        break;
+                    }
                     await SendProcessIpcAsync(cVersions).ConfigureAwait(false);
                     await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
                     if (LaunchAfterPrepare)
@@ -784,6 +818,11 @@ public class ClientStrategy : IStrategy
 
                     await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
                     await SafeReportUpdateAppliedAsync(hooksCtx, _upgradeRecordId).ConfigureAwait(false);
+                    if (cVersions.Count == 0)
+                    {
+                        GeneralTracer.Warn("ClientStrategy: Both scenario produced no Client packages; skipping IPC and upgrade launch.");
+                        break;
+                    }
                     await SendProcessIpcAsync(cVersions).ConfigureAwait(false);
                     if (LaunchAfterPrepare)
                     {

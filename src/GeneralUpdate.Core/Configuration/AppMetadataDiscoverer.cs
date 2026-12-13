@@ -19,6 +19,12 @@ public static class AppMetadataDiscoverer
         if (context == null)
             throw new System.ArgumentNullException(nameof(context));
 
+        // Guard: requests built without SetInstallPath (or hand-constructed configs)
+        // can carry a null InstallPath; fall back to the process base directory
+        // instead of crashing in Path.Combine before the version check even runs.
+        if (string.IsNullOrWhiteSpace(context.InstallPath))
+            context.InstallPath = System.AppDomain.CurrentDomain.BaseDirectory;
+
         var installPath = context.InstallPath;
         var manifestPath = System.IO.Path.Combine(installPath, ManifestInfo.FileName);
         var manifest = ManifestInfo.Load(manifestPath);

@@ -40,13 +40,16 @@ namespace GeneralUpdate.Core.Strategy;
 /// The upgrade side is responsible only for applying updates and launching the application -- zero network overhead.
 /// </para>
 /// </remarks>
-public class UpdateStrategy : IStrategy
+public class UpdateStrategy : IStrategy, ICancellableWorkflow
 {
     private UpdateContext? _configInfo;
     private IStrategy? _osStrategy;
     private IStrategy? _customOsStrategy;
     private int? _reportTypeOverride;
     private int _reportType = 1; // 1=Upgrade(active poll), 2=Push(SignalR push)
+
+    /// <summary>Cancellation token propagated to the underlying OS apply pipeline.</summary>
+    public System.Threading.CancellationToken CancellationToken { get; set; } = System.Threading.CancellationToken.None;
 
     /// <summary>
     /// Gets or sets the lifecycle hooks. Injected by the bootstrap to execute custom logic at key points in the update flow.
@@ -91,6 +94,7 @@ public class UpdateStrategy : IStrategy
         {
             if (_pendingDiffPipeline != null) abs.DiffPipeline = _pendingDiffPipeline;
             abs.Reporter = this.Reporter;
+            abs.CancellationToken = CancellationToken;
         }
     }
 

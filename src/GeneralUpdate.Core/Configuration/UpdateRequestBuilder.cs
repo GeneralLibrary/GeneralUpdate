@@ -526,7 +526,10 @@ namespace GeneralUpdate.Core.Configuration
         /// </exception>
         public UpdateRequest Build()
         {
-            // 创建 UpdateRequest 对象，填入所有值
+            // 创建 UpdateRequest 对象，填入所有值。
+            // Identity fields fall back to the base-class defaults when they were never
+            // set: assigning null explicitly would override "Client"/"1.0.0"/BaseDirectory
+            // and crash manifest discovery (Path.Combine with null) before any HTTP call.
             var configinfo = new UpdateRequest
             {
                 UpdateUrl = _updateUrl,
@@ -535,13 +538,15 @@ namespace GeneralUpdate.Core.Configuration
                 AuthScheme = _authScheme,
                 BasicUsername = _basicUsername,
                 BasicPassword = _basicPassword,
-                UpdateAppName = _appName,
-                MainAppName = _mainAppName,
-                ClientVersion = _clientVersion,
+                UpdateAppName = string.IsNullOrWhiteSpace(_appName) ? "Update.exe" : _appName,
+                MainAppName = string.IsNullOrWhiteSpace(_mainAppName) ? "Client" : _mainAppName,
+                ClientVersion = string.IsNullOrWhiteSpace(_clientVersion) ? "1.0.0" : _clientVersion,
                 UpgradeClientVersion = _upgradeClientVersion,
                 AppSecretKey = _appSecretKey,
                 ProductId = _productId,
-                InstallPath = _installPath,
+                InstallPath = string.IsNullOrWhiteSpace(_installPath)
+                    ? AppDomain.CurrentDomain.BaseDirectory
+                    : _installPath,
                 UpdateLogUrl = _updateLogUrl,
                 ReportUrl = _reportUrl,
                 Bowl = _bowl,
