@@ -226,46 +226,104 @@ public class DefaultDownloadOrchestrator : IDownloadOrchestrator
             try
             {
                 var fileName = GetFileName(asset);
+                if (!DownloadPathSafety.IsValidFileName(fileName))
+                {
+                    GeneralTracer.Error($"DefaultDownloadOrchestrator: asset '{asset.Name}' resolves to an invalid file name '{fileName}', refusing to write outside the download directory.");
+                    lock (results)
+                    {
+                        results.Add(new DownloadResult(asset, null, 0, TimeSpan.Zero, 0, false,
+                            $"Invalid or unsafe package file name: {fileName}")
+                        {
+                            Error = new IOException($"Invalid or unsafe package file name: {fileName}"),
+                            FailureCategory = Reporting.FailureCategory.Download
+                        });
+                    }
+                    return;
+                }
+
                 var destPath = Path.Combine(destDir, fileName);
 
                 var executor = _customExecutor ?? new HttpDownloadExecutor(_httpClient, _options.DownloadTimeout, _options.EnableResume);
                 var pipeline = _pipelineFactory?.Invoke(asset.SHA256) ?? new DefaultDownloadPipeline(asset.SHA256);
 
-                var result = await _policy.ExecuteAsync(async ct =>
+                DownloadResult result;
+                try
                 {
-                    // Download
-                    var downloadResult = await executor.ExecuteAsync(
-                        asset, destPath,
-                        progress != null ? new AssetProgressReporter(progress, asset.Name) : null,
-                        ct).ConfigureAwait(false);
-
-                    if (!downloadResult.Success)
-                        return downloadResult;
-
-                    // Verify (SHA256) — conditionally skipped when VerifyChecksum is false
-                    if (!_options.VerifyChecksum)
+                    result = await _policy.ExecuteAsync(async ct =>
                     {
-                        GeneralTracer.Info($"DefaultDownloadOrchestrator: checksum verification skipped for {asset.Name} (VerifyChecksum=false).");
-                        return downloadResult;
-                    }
+                        // Download
+                        var downloadResult = await executor.ExecuteAsync(
+                            asset, destPath,
+                            progress != null ? new AssetProgressReporter(progress, asset.Name) : null,
+                            ct).ConfigureAwait(false);
 
-                    try
-                    {
-                        await pipeline.ProcessAsync(destPath, ct).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        return new DownloadResult(asset, destPath,
-                            downloadResult.DownloadedBytes, downloadResult.Duration,
-                            downloadResult.RetryCount, false, $"SHA256 verification failed: {ex.Message}")
+                        if (!downloadResult.Success)
                         {
-                            Error = ex,
-                            FailureCategory = Reporting.FailureCategory.Verify
-                        };
-                    }
+                            // The retry policy only retries thrown exceptions, and the executor
+                            // reports failures as results — rethrow transient errors here so the
+                            // configured retry count actually takes effect. Permanent failures
+                            // (4xx, auth, etc.) stay as failed results.
+                            if (downloadResult.Error is { } downloadError
+                                && DefaultRetryPolicy.IsRetryable(downloadError)
+                                && !ct.IsCancellationRequested)
+                            {
+                                throw downloadError;
+                            }
+                            return downloadResult;
+                        }
 
-                    return downloadResult;
-                }, token).ConfigureAwait(false);
+                        // Verify (SHA256) — conditionally skipped when VerifyChecksum is false
+                        if (!_options.VerifyChecksum)
+                        {
+                            GeneralTracer.Info($"DefaultDownloadOrchestrator: checksum verification skipped for {asset.Name} (VerifyChecksum=false).");
+                            return downloadResult;
+                        }
+
+                        try
+                        {
+                            await pipeline.ProcessAsync(destPath, ct).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            // A corrupt partial must not be kept: with resume enabled the next
+                            // attempt would append fresh bytes behind the corrupt prefix and the
+                            // checksum would fail forever. Delete it, then throw to drive the
+                            // retry (a full re-download on the next attempt).
+                            try
+                            {
+                                if (File.Exists(destPath))
+                                {
+                                    File.SetAttributes(destPath, FileAttributes.Normal);
+                                    File.Delete(destPath);
+                                }
+                            }
+                            catch (Exception cleanupEx)
+                            {
+                                GeneralTracer.Warn($"DefaultDownloadOrchestrator: failed to delete corrupt download '{destPath}': {cleanupEx.Message}");
+                            }
+                            throw new InvalidDataException($"SHA256 verification failed: {ex.Message}", ex);
+                        }
+
+                        return downloadResult;
+                    }, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // Retries exhausted (or a non-retryable error escaped): keep the batch
+                    // contract and report a failed result instead of tearing down the whole batch.
+                    GeneralTracer.Error($"DefaultDownloadOrchestrator: giving up on '{asset.Name}' after retries. {ex.Message}", ex);
+                    result = new DownloadResult(asset, destPath, 0, TimeSpan.Zero, 0, false, ex.Message)
+                    {
+                        Error = ex,
+                        FailureCategory = ex is InvalidDataException
+                            ? Reporting.FailureCategory.Verify
+                            : (ex is TimeoutException ? Reporting.FailureCategory.Timeout : Reporting.FailureCategory.Download)
+                    };
+                }
 
                 lock (results)
                 {

@@ -169,8 +169,14 @@ public class HttpDownloadSource : Abstractions.IDownloadSource
     /// </returns>
     private static DownloadAsset MapVersionEntry(VersionEntry v)
     {
+        // Strip any directory component the server might have included so a value
+        // like "..\\..\\packet.zip" can never address a file outside the download
+        // directory. A name with illegal characters survives as-is so the
+        // orchestrator can fail that asset explicitly instead of writing anywhere.
+        var rawName = v.Name ?? v.Version ?? "unknown";
+        var safeName = DownloadPathSafety.ToSafeFileName(rawName) ?? rawName;
         return new DownloadAsset(
-            Name: v.Name ?? v.Version ?? "unknown",
+            Name: safeName,
             Url: v.Url ?? string.Empty,
             Size: v.Size ?? 0,
             SHA256: v.Hash,

@@ -133,22 +133,66 @@ public class HttpDownloadExecutor : IDownloadExecutor
                 request, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 .ConfigureAwait(false);
 
+            // A 416 means the Range start is beyond the entity. With resume enabled the
+            // common case is a fully-downloaded leftover from a previous run: the entity
+            // length advertised by Content-Range equals the local length, so the file is
+            // already complete — accept it and let the (mandatory) hash check decide.
+            // A length mismatch means the local prefix is stale/oversized; drop it and
+            // surface a retryable error so the next attempt fetches the file from scratch.
+            if (response.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
+            {
+                var entityLength = response.Content.Headers.ContentRange?.Length;
+                if (existingBytes > 0 && entityLength.HasValue && entityLength.Value == existingBytes)
+                {
+                    GeneralTracer.Info($"HttpDownloadExecutor: 416 with matching length {existingBytes} for '{destPath}', treating the resumed file as complete.");
+                    sw.Stop();
+                    progress?.Report(new DownloadProgress(
+                        Path.GetFileName(destPath), existingBytes, existingBytes,
+                        100, DownloadStatus.Completed, asset.VersionContext));
+                    return new DownloadResult(asset, destPath, existingBytes, sw.Elapsed, retries, true, null);
+                }
+
+                GeneralTracer.Warn($"HttpDownloadExecutor: 416 for '{destPath}' (local={existingBytes}, entity={entityLength?.ToString() ?? "unknown"}), discarding the local prefix for a full re-download.");
+                if (existingBytes > 0 && File.Exists(destPath))
+                {
+                    File.SetAttributes(destPath, FileAttributes.Normal);
+                    File.Delete(destPath);
+                }
+                throw new HttpRequestException($"Server responded 416 RequestedRangeNotSatisfiable for '{asset.Url}'.");
+            }
+
+            // Validate status BEFORE touching the local partial. Deleting the resume
+            // prefix on a 5xx/4xx response would throw away perfectly good progress.
+            response.EnsureSuccessStatusCode();
+
             if (_enableResume && existingBytes > 0 && response.StatusCode != System.Net.HttpStatusCode.PartialContent)
             {
                 GeneralTracer.Debug($"HttpDownloadExecutor: server returned {response.StatusCode} (expected 206) for '{destPath}', restarting the download from scratch.");
                 existingBytes = 0;
-                File.Delete(destPath);
+                if (File.Exists(destPath)) File.Delete(destPath);
             }
 
-            response.EnsureSuccessStatusCode();
             var totalBytes = response.Content.Headers.ContentLength ?? -1;
 
             var mode = existingBytes > 0 ? FileMode.Append : FileMode.Create;
+            var directory = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
             using var fs = new FileStream(destPath, mode, FileAccess.Write, FileShare.None);
             using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
 
+            // The body read is covered by an inactivity watchdog (reset on every chunk),
+            // so a half-open connection that stops sending bytes aborts instead of hanging
+            // forever. CancelAfter above only bounds the response-header wait.
             var (downloaded, elapsed) = await StreamDownloadAsync(stream, fs, totalBytes, existingBytes,
-                destPath, progress, sw, token, asset.VersionContext).ConfigureAwait(false);
+                destPath, progress, sw, cts.Token, asset.VersionContext, _timeout).ConfigureAwait(false);
+
+            // Verify the transfer length whenever the server announced one (simple 200/206).
+            if (totalBytes > 0)
+            {
+                var expectedLength = totalBytes + existingBytes;
+                if (downloaded != expectedLength)
+                    throw new IOException($"Truncated download for '{asset.Name}': expected {expectedLength} bytes but received {downloaded}.");
+            }
 
             progress?.Report(new DownloadProgress(
                 Path.GetFileName(destPath), downloaded,
@@ -157,14 +201,22 @@ public class HttpDownloadExecutor : IDownloadExecutor
 
             return new DownloadResult(asset, destPath, downloaded, elapsed, retries, true, null);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
         {
-            GeneralTracer.Error($"HttpDownloadExecutor: download failed '{asset.Url}' -> '{destPath}' after {sw.Elapsed}. {ex.Message}", ex);
+            // A cancellation coming from the internal timeout (not the caller's token)
+            // is a timeout, not a user cancellation — surface it as such for the retry
+            // policy and telemetry.
+            var effective = ex is TaskCanceledException && !token.IsCancellationRequested
+                ? new TimeoutException($"Download of '{asset.Name}' timed out after {_timeout.TotalSeconds:0}s without data.", ex)
+                : ex;
+            GeneralTracer.Error($"HttpDownloadExecutor: download failed '{asset.Url}' -> '{destPath}' after {sw.Elapsed}. {effective.Message}", effective);
             sw.Stop();
-            return new DownloadResult(asset, destPath, existingBytes, sw.Elapsed, retries, false, ex.Message)
+            return new DownloadResult(asset, destPath, existingBytes, sw.Elapsed, retries, false, effective.Message)
             {
-                Error = ex,
-                FailureCategory = Reporting.FailureCategory.Download
+                Error = effective,
+                FailureCategory = effective is TimeoutException
+                    ? Reporting.FailureCategory.Timeout
+                    : Reporting.FailureCategory.Download
             };
         }
     }
@@ -182,6 +234,11 @@ public class HttpDownloadExecutor : IDownloadExecutor
     /// <param name="progress">An optional progress reporter.</param>
     /// <param name="sw">A stopwatch for measuring download duration.</param>
     /// <param name="token">A cancellation token.</param>
+    /// <param name="inactivityTimeout">
+    /// Optional per-read inactivity timeout. The timer is reset every time data arrives,
+    /// so it bounds gaps between chunks rather than the whole transfer; an active
+    /// download of any size is never cut short. A stalled connection cancels the read.
+    /// </param>
     /// <returns>A tuple containing the actual bytes downloaded and the elapsed duration.</returns>
     /// <remarks>
     /// <para>
@@ -197,27 +254,76 @@ public class HttpDownloadExecutor : IDownloadExecutor
     internal static async Task<(long Downloaded, TimeSpan Elapsed)> StreamDownloadAsync(
         Stream source, Stream dest, long totalBytes, long existingBytes,
         string destPath, IProgress<DownloadProgress>? progress, Stopwatch sw, CancellationToken token,
-        object? versionContext = null)
+        object? versionContext = null, TimeSpan? inactivityTimeout = null)
     {
         var buffer = new byte[8192];
         long downloaded = existingBytes;
         long lastReport = 0;
         int read;
 
-        while ((read = await source.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false)) > 0)
+        CancellationTokenSource? stallCts = null;
+        Task? watchdog = null;
+        // Environment.TickCount is available on every target (incl. netstandard2.0);
+        // int subtraction stays correct across the ~49-day wrap.
+        int lastActivityMs = Environment.TickCount;
+        if (inactivityTimeout is { TotalMilliseconds: > 0 } timeout)
         {
-            await dest.WriteAsync(buffer, 0, read, token).ConfigureAwait(false);
-            downloaded += read;
-
-            var now = sw.ElapsedMilliseconds;
-            if (now - lastReport >= 250 || downloaded == totalBytes + existingBytes)
+            stallCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var periodMs = (int)Math.Min(timeout.TotalMilliseconds, int.MaxValue);
+            watchdog = Task.Run(async () =>
             {
-                lastReport = now;
-                var pct = totalBytes > 0 ? (double)downloaded / (totalBytes + existingBytes) * 100 : -1;
-                progress?.Report(new DownloadProgress(
-                    Path.GetFileName(destPath), downloaded,
-                    totalBytes > 0 ? totalBytes + existingBytes : null,
-                    pct, DownloadStatus.Downloading, versionContext));
+                try
+                {
+                    while (!stallCts.IsCancellationRequested)
+                    {
+                        await Task.Delay(periodMs, stallCts.Token).ConfigureAwait(false);
+                        var idleMs = Environment.TickCount - Volatile.Read(ref lastActivityMs);
+                        if (idleMs >= periodMs)
+                        {
+                            stallCts.Cancel();
+                            return;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Normal shutdown.
+                }
+            });
+        }
+
+        var readToken = stallCts?.Token ?? token;
+        try
+        {
+            while ((read = await source.ReadAsync(buffer, 0, buffer.Length, readToken).ConfigureAwait(false)) > 0)
+            {
+                Volatile.Write(ref lastActivityMs, Environment.TickCount);
+                await dest.WriteAsync(buffer, 0, read, token).ConfigureAwait(false);
+                downloaded += read;
+
+                var now = sw.ElapsedMilliseconds;
+                if (now - lastReport >= 250 || downloaded == totalBytes + existingBytes)
+                {
+                    lastReport = now;
+                    var pct = totalBytes > 0 ? (double)downloaded / (totalBytes + existingBytes) * 100 : -1;
+                    progress?.Report(new DownloadProgress(
+                        Path.GetFileName(destPath), downloaded,
+                        totalBytes > 0 ? totalBytes + existingBytes : null,
+                        pct, DownloadStatus.Downloading, versionContext));
+                }
+            }
+        }
+        finally
+        {
+            if (stallCts != null)
+            {
+                stallCts.Cancel();
+                stallCts.Dispose();
+                if (watchdog != null)
+                {
+                    try { await watchdog.ConfigureAwait(false); }
+                    catch { /* watchdog never throws beyond cancellation */ }
+                }
             }
         }
 
