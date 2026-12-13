@@ -429,11 +429,9 @@ namespace GeneralUpdate.Core.FileSystem
                     bool shouldSkip = false;
                     foreach (var notBackup in skipDirectorys)
                     {
-                        // Use prefix matching instead of substring Contains to avoid
-                        // false-positive skips (e.g. a directory named "myapp-backup-config"
-                        // should not be skipped just because "backup-" appears in its name).
-                        var dirName = dic.Name;
-                        if (dirName.StartsWith(notBackup, StringComparison.OrdinalIgnoreCase))
+                        // Trailing '-' patterns are prefix rules ("backup-"); others are
+                        // exact names ("fail"), so business folders like "failover" survive.
+                        if (global::GeneralUpdate.Core.FileSystem.BlackMatcher.MatchesSkipRule(dic.Name, notBackup))
                         {
                             shouldSkip = true;
                             break;
@@ -564,7 +562,7 @@ namespace GeneralUpdate.Core.FileSystem
                     Directory.CreateDirectory(stagingPath);
                     if (rejectReparsePoints)
                         DurableUpdateSnapshotManifest.EnsureNoReparsePointsInPath(stagingPath);
-                    CopyDirectory(sourcePath, stagingPath, effectiveDirectories, rejectReparsePoints);
+                    CopyDirectory(sourcePath, stagingPath, effectiveDirectories, rejectReparsePoints, stagingPath);
                     if (rejectReparsePoints)
                     {
                         DurableUpdateSnapshotManifest.EnsureNoReparsePointsInPath(sourcePath);
@@ -577,19 +575,53 @@ namespace GeneralUpdate.Core.FileSystem
                 }
                 catch
                 {
-                    if (!rejectReparsePoints && Directory.Exists(stagingPath)) DeleteDirectory(stagingPath);
+                    // Always drop the half-populated staging directory. It is a throwaway
+                    // copy; leaving it behind leaks a full installation-sized directory on
+                    // every failed attempt and nothing else references it.
+                    if (Directory.Exists(stagingPath))
+                    {
+                        try { DeleteDirectory(stagingPath); }
+                        catch (Exception cleanupEx)
+                        {
+                            GeneralTracer.Warn($"StorageManager.Backup: failed to clean staging '{stagingPath}': {cleanupEx.Message}");
+                        }
+                    }
                     throw;
                 }
                 return;
             }
 
-            if (Directory.Exists(backupPath)) DeleteDirectory(backupPath);
-            Directory.CreateDirectory(backupPath);
-            CopyDirectory(sourcePath, backupPath, effectiveDirectories);
+            // Publish atomically: copy into a staging directory next to the destination,
+            // then remove the previous backup and move the new one into place. The old
+            // "delete then copy in place" order destroyed the only backup when a copy
+            // failed halfway (disk full, locked file).
+            var legacyParent = Path.GetDirectoryName(backupPath)!;
+            var legacyStaging = Path.Combine(legacyParent, ".staging-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(legacyStaging);
+                // Exclude the staging destination explicitly: when the backup directory
+                // lives inside the source tree, the staging copy must not recurse into itself.
+                CopyDirectory(sourcePath, legacyStaging, effectiveDirectories, excludePath: legacyStaging);
+                if (Directory.Exists(backupPath)) DeleteDirectory(backupPath);
+                Directory.Move(legacyStaging, backupPath);
+            }
+            catch
+            {
+                if (Directory.Exists(legacyStaging))
+                {
+                    try { DeleteDirectory(legacyStaging); }
+                    catch (Exception cleanupEx)
+                    {
+                        GeneralTracer.Warn($"StorageManager.Backup: failed to clean staging '{legacyStaging}': {cleanupEx.Message}");
+                    }
+                }
+                throw;
+            }
         }
 
         private static void CopyDirectory(string sourceDir, string targetDir, IReadOnlyList<string> directoryNames,
-            bool rejectReparsePoints = false)
+            bool rejectReparsePoints = false, string? excludePath = null)
         {
             if (rejectReparsePoints)
             {
@@ -597,11 +629,18 @@ namespace GeneralUpdate.Core.FileSystem
                 DurableUpdateSnapshotManifest.EnsureNoReparsePointsInPath(targetDir);
             }
 
+            var comparison = Path.DirectorySeparatorChar == '\\'
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
             foreach (string dirPath in Directory.GetDirectories(sourceDir, "*", SearchOption.TopDirectoryOnly))
             {
                 if (rejectReparsePoints) DurableUpdateSnapshotManifest.RejectReparsePoint(dirPath);
                 var dirName = Path.GetFileName(dirPath);
-                if (!directoryNames.Any(name => dirName.StartsWith(name, StringComparison.OrdinalIgnoreCase)))
+                var excludedByPath = excludePath != null
+                    && string.Equals(Path.GetFullPath(dirPath), Path.GetFullPath(excludePath), comparison);
+                if (!excludedByPath
+                    && !directoryNames.Any(name => global::GeneralUpdate.Core.FileSystem.BlackMatcher.MatchesSkipRule(dirName, name)))
                 {
                     string newTargetDir = Path.Combine(targetDir, Path.GetFileName(dirPath));
                     Directory.CreateDirectory(newTargetDir);
@@ -650,22 +689,47 @@ namespace GeneralUpdate.Core.FileSystem
                 Directory.CreateDirectory(sourcePath);
             }
 
-            CopyDirectory(backupPath, sourcePath);
+            var failures = new List<Exception>();
+            CopyDirectory(backupPath, sourcePath, failures);
+            if (failures.Count > 0)
+                throw new AggregateException(
+                    $"Restore from '{backupPath}' completed with {failures.Count} error(s); the installation may be incomplete.", failures);
         }
 
-        private static void CopyDirectory(string sourceDir, string targetDir)
+        private static void CopyDirectory(string sourceDir, string targetDir, List<Exception>? failures = null)
         {
+            Directory.CreateDirectory(targetDir);
+
             foreach (string dirPath in Directory.GetDirectories(sourceDir, "*", SearchOption.TopDirectoryOnly))
             {
                 string newTargetDir = Path.Combine(targetDir, Path.GetFileName(dirPath));
-                Directory.CreateDirectory(newTargetDir);
-                CopyDirectory(dirPath, newTargetDir);
+                try
+                {
+                    Directory.CreateDirectory(newTargetDir);
+                    CopyDirectory(dirPath, newTargetDir, failures);
+                }
+                catch (Exception ex) when (failures != null)
+                {
+                    failures.Add(new IOException($"Failed to restore directory '{newTargetDir}': {ex.Message}", ex));
+                }
             }
 
             foreach (string filePath in Directory.GetFiles(sourceDir, "*.*", SearchOption.TopDirectoryOnly))
             {
                 string newFilePath = Path.Combine(targetDir, Path.GetFileName(filePath));
-                File.Copy(filePath, newFilePath, true);
+                try
+                {
+                    // Read-only targets (and locked attributes) make File.Copy overwrite fail;
+                    // clear attributes first, mirroring the extraction path.
+                    if (File.Exists(newFilePath))
+                        File.SetAttributes(newFilePath, FileAttributes.Normal);
+                    File.Copy(filePath, newFilePath, true);
+                }
+                catch (Exception ex)
+                {
+                    if (failures == null) throw;
+                    failures.Add(new IOException($"Failed to restore file '{newFilePath}': {ex.Message}", ex));
+                }
             }
         }
 

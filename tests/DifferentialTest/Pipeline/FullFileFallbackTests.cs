@@ -122,8 +122,12 @@ namespace DifferentialTest.Pipeline
             File.WriteAllBytes(patchFile, patch.Take(patch.Length / 3).ToArray());
 
             var recorder = new ProgressRecorder();
-            await new DiffPipelineBuilder().Build().DirtyAsync(
-                Path.GetDirectoryName(appFile)!, Path.GetDirectoryName(patchFile)!, recorder);
+            // Per-file failures now fail the whole apply (reported via progress AND thrown),
+            // so callers never mistake a half-new/half-old result for a successful update.
+            await Assert.ThrowsAsync<AggregateException>(() => new DiffPipelineBuilder()
+                .WithProgress(recorder)
+                .Build()
+                .DirtyAsync(Path.GetDirectoryName(appFile)!, Path.GetDirectoryName(patchFile)!, recorder));
 
             Assert.True(recorder.HasError);
             Assert.Equal(oldContent, File.ReadAllBytes(appFile));
@@ -211,12 +215,13 @@ namespace DifferentialTest.Pipeline
             string appDir = Path.GetDirectoryName(appFile)!;
 
             var recorder = new ProgressRecorder();
-            // StopOnFirstError=false (default): the failure is reported per-file, original kept.
+            // The unusable fallback result is recorded per file and surfaces as an aggregate failure.
             var failingPipeline = new DiffPipelineBuilder()
                 .WithFullFileFallback((relativePath, ct) => Task.FromResult(Path.Combine(_testDir, "does_not_exist.bin")))
                 .WithProgress(recorder)
                 .Build();
-            await failingPipeline.DirtyAsync(appDir, Path.GetDirectoryName(patchFile)!);
+            await Assert.ThrowsAsync<AggregateException>(() =>
+                failingPipeline.DirtyAsync(appDir, Path.GetDirectoryName(patchFile)!));
 
             Assert.True(recorder.HasError);
             Assert.Equal(oldContent, File.ReadAllBytes(appFile));
@@ -238,9 +243,10 @@ namespace DifferentialTest.Pipeline
                 .WithProgress(recorder)
                 .Build();
 
-            await pipeline.DirtyAsync(appDir, Path.GetDirectoryName(patchFile)!);
+            // Original kept; the failure is now thrown (aggregated) in addition to progress.
+            await Assert.ThrowsAsync<AggregateException>(() =>
+                pipeline.DirtyAsync(appDir, Path.GetDirectoryName(patchFile)!));
 
-            // Original file kept intact; failure surfaced through progress reporting.
             Assert.Equal(oldContent, File.ReadAllBytes(appFile));
             Assert.True(recorder.HasError);
         }

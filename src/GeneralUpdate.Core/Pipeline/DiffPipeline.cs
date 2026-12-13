@@ -227,6 +227,9 @@ public class DiffPipeline
         int total = differentFiles.Count;
         if (total == 0)
         {
+            // No content changes, but the new version may still have removed files —
+            // the delete manifest must be written in that "deletions-only" case too.
+            WriteDeleteManifest(sourcePath, targetPath, patchPath);
             reporter?.Report(DiffProgress.Complete(0));
             if (_options.ProduceBundle)
                 await WrapIntoBundle(patchPath, targetPath, cancellationToken);
@@ -234,6 +237,7 @@ public class DiffPipeline
         }
 
         int completed = 0;
+        var cleanFailures = new List<Exception>();
         using var semaphore = new SemaphoreSlim(_options.MaxDegreeOfParallelism);
 
         var tasks = differentFiles.Select(file => Task.Run(async () =>
@@ -255,12 +259,9 @@ public class DiffPipeline
                         await _binaryDiffer.CleanAsync(oldFile.FullName, file.FullName, tempPatchPath, cancellationToken);
 
                         // Ship the new-version file verbatim when the patch barely saves anything.
-                        // Never for blacklisted formats (.pdb, .json, ...): Dirty does not copy those
-                        // into the application directory, so the patch is their only delivery path
-                        // and discarding it would silently leave the file at its old version.
                         var ratio = _options.MinSavingsRatio;
                         var extension = Path.GetExtension(file.FullName);
-                        if (ratio > 0 && !BlackDefaults.DefaultFormats.Contains(extension))
+                        if (ratio > 0 && !System.Linq.Enumerable.Contains(BlackDefaults.DefaultFormats, extension, System.StringComparer.OrdinalIgnoreCase))
                         {
                             var patchLength = new FileInfo(tempPatchPath).Length;
                             var originalLength = new FileInfo(file.FullName).Length;
@@ -288,7 +289,13 @@ public class DiffPipeline
             }
             catch (Exception ex) when (!_options.StopOnFirstError)
             {
-                GeneralTracer.Warn($"DiffPipeline: failed to generate clean diff for '{file.FullName}', the file is skipped in this patch. {ex.Message}");
+                // Record instead of silently swallowing: a package missing a patch for one
+                // file must fail production, otherwise clients install a partial update.
+                GeneralTracer.Error($"DiffPipeline: failed to generate clean diff for '{file.FullName}'. {ex.Message}", ex);
+                lock (cleanFailures)
+                {
+                    cleanFailures.Add(new InvalidOperationException($"Failed to generate patch for '{file.FullName}': {ex.Message}", ex));
+                }
                 int done = Interlocked.Increment(ref completed);
                 reporter?.Report(new DiffProgress(done, total, file.Name, ex.Message));
             }
@@ -300,17 +307,31 @@ public class DiffPipeline
 
         await Task.WhenAll(tasks);
 
+        // A package produced despite per-file generation failures is incomplete by definition —
+        // fail rather than bundling it.
+        if (cleanFailures.Count > 0)
+            throw new AggregateException($"{cleanFailures.Count} file(s) failed during differential patch generation.", cleanFailures);
+
+        WriteDeleteManifest(sourcePath, targetPath, patchPath);
+
+        reporter?.Report(DiffProgress.Complete(total));
+
+        if (_options.ProduceBundle)
+            await WrapIntoBundle(patchPath, targetPath, cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes <see cref="DeleteListFileName"/> listing files present in <paramref name="sourcePath"/>
+    /// but absent from <paramref name="targetPath"/>. A no-op when there are no deletions.
+    /// </summary>
+    private void WriteDeleteManifest(string sourcePath, string targetPath, string patchPath)
+    {
         var exceptFiles = _cleanMatcher.Except(sourcePath, targetPath)?.ToList();
         if (exceptFiles is { Count: > 0 })
         {
             var deletePath = Path.Combine(patchPath, DeleteListFileName);
             StorageManager.CreateJson(deletePath, exceptFiles, FileNodesJsonContext.Default.ListFileNode);
         }
-
-        reporter?.Report(DiffProgress.Complete(total));
-
-        if (_options.ProduceBundle)
-            await WrapIntoBundle(patchPath, targetPath, cancellationToken);
     }
 
     /// <summary>
@@ -372,7 +393,7 @@ public class DiffPipeline
         var patchFiles = StorageManager.GetAllFiles(patchPath, skipDirectory).ToList();
         var oldFiles = StorageManager.GetAllFiles(appPath, skipDirectory).ToList();
 
-        HandleDeleteList(patchFiles, oldFiles);
+        HandleDeleteList(appPath, patchFiles, oldFiles);
         oldFiles = StorageManager.GetAllFiles(appPath, skipDirectory).ToList();
 
         int total = oldFiles.Count;
@@ -384,12 +405,21 @@ public class DiffPipeline
         }
 
         int completed = 0;
+        var applyFailures = new List<Exception>();
         using var semaphore = new SemaphoreSlim(_options.MaxDegreeOfParallelism);
 
         var matchedPairs = new List<(FileInfo OldFile, FileInfo PatchFile)>();
         foreach (var oldFile in oldFiles)
         {
-            var patchFile = _dirtyMatcher.Match(oldFile, patchFiles);
+            // Restrict candidates to the mirror subdirectory first. Matching by file name
+            // alone across a flat list pairs e.g. plugins/a/x.dll with plugins/b/x.dll.patch
+            // whenever two updated files share a name.
+            var relativeDir = GetRelativeDirectory(appPath, oldFile.FullName);
+            var candidates = patchFiles
+                .Where(pf => string.Equals(
+                    GetRelativeDirectory(patchPath, pf.FullName), relativeDir, PathComparison))
+                .ToList();
+            var patchFile = _dirtyMatcher.Match(oldFile, candidates);
             if (patchFile != null)
                 matchedPairs.Add((oldFile, patchFile));
         }
@@ -411,8 +441,15 @@ public class DiffPipeline
             }
             catch (Exception ex) when (!_options.StopOnFirstError)
             {
-                // Dirty-side failures modify user files and are more severe than clean-side skips.
+                // Dirty-side failures leave user files at the old version. Record every one
+                // and fail the whole apply after the batch — reporting "success" here would
+                // start a half-new/half-old application.
                 GeneralTracer.Error($"DiffPipeline: failed to apply patch '{pair.PatchFile.FullName}' to '{pair.OldFile.FullName}', the file keeps its old version. {ex.Message}", ex);
+                lock (applyFailures)
+                {
+                    applyFailures.Add(new InvalidOperationException(
+                        $"Failed to apply patch '{pair.PatchFile.Name}' to '{pair.OldFile.Name}': {ex.Message}", ex));
+                }
                 int done = Interlocked.Increment(ref completed);
                 reporter?.Report(new DiffProgress(done, total, pair.OldFile.Name, ex.Message));
             }
@@ -423,8 +460,33 @@ public class DiffPipeline
         }, cancellationToken));
 
         await Task.WhenAll(tasks);
+
+        if (applyFailures.Count > 0)
+        {
+            reporter?.Report(DiffProgress.Complete(total));
+            throw new AggregateException(
+                $"{applyFailures.Count} file(s) failed while applying the differential update.", applyFailures);
+        }
+
         reporter?.Report(DiffProgress.Complete(total));
         await CopyUnknownFiles(appPath, patchPath);
+    }
+
+    /// <summary>Path comparison used for mirror-directory matching (Windows is case-insensitive).</summary>
+    private static readonly StringComparison PathComparison =
+        Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    /// <summary>
+    /// Returns the directory of <paramref name="fullPath"/> relative to <paramref name="root"/>
+    /// using forward slashes, or an empty string for a file directly in the root.
+    /// </summary>
+    private static string GetRelativeDirectory(string root, string fullPath)
+    {
+        var prefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!fullPath.StartsWith(prefix, PathComparison)) return string.Empty;
+        var relative = fullPath.Substring(prefix.Length);
+        var dir = Path.GetDirectoryName(relative);
+        return string.IsNullOrEmpty(dir) ? string.Empty : dir.Replace('\\', '/');
     }
 
     /// <summary>
@@ -650,21 +712,22 @@ public class DiffPipeline
     /// <summary>
     /// Processes the deletion manifest (generalupdate.delete.json) and removes obsolete files from the application directory.
     /// </summary>
+    /// <param name="appPath">The application installation directory.</param>
     /// <param name="patchFiles">The list of files in the patch directory.</param>
     /// <param name="oldFiles">The list of files in the application directory.</param>
     /// <remarks>
     /// <para>
-    /// This method locates the <c>generalupdate.delete.json</c> file in the patch directory,
-    /// which contains a list of SHA256 hash values for files that have been deleted in the new version.
-    /// It then scans each file in the application directory, computes its SHA256 hash, and compares it
-    /// against the values in the manifest. Matching files are deleted.
+    /// A file is deleted only when BOTH its content hash AND its application-relative path
+    /// match a manifest entry. Matching on hash alone used to delete unrelated copies of the
+    /// same content living in other subdirectories (the same dll shipped under several plugin
+    /// folders, or a file that merely moved directories).
     /// </para>
     /// <para>
-    /// Note: Before deletion, file attributes are reset to <see cref="FileAttributes.Normal"/> to prevent
-    /// deletion failures caused by read-only attributes.
+    /// Per-file deletion errors (e.g. a locked file) are collected and surfaced together
+    /// instead of aborting the whole apply before any patch runs.
     /// </para>
     /// </remarks>
-    private static void HandleDeleteList(IEnumerable<FileInfo> patchFiles, List<FileInfo> oldFiles)
+    private static void HandleDeleteList(string appPath, IEnumerable<FileInfo> patchFiles, List<FileInfo> oldFiles)
     {
         var json = patchFiles.FirstOrDefault(i => i.Name.Equals(DeleteListFileName, StringComparison.OrdinalIgnoreCase));
         if (json == null) return;
@@ -672,15 +735,17 @@ public class DiffPipeline
         var deleteFiles = StorageManager.GetJson<List<FileNode>>(json.FullName, FileNodesJsonContext.Default.ListFileNode);
         if (deleteFiles == null) return;
 
-        // Build a HashSet of delete-manifest hashes (hex strings from FileNode.Hash)
-        // so each oldFile is checked in O(1) instead of O(n × m).
-        var deleteHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Key entries by forward-slash relative path; hash is checked in addition.
+        var deleteByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var del in deleteFiles)
         {
-            if (!string.IsNullOrEmpty(del.Hash))
-                deleteHashes.Add(del.Hash);
+            if (string.IsNullOrEmpty(del.RelativePath) || string.IsNullOrEmpty(del.Hash)) continue;
+            // RelativePath is produced from Uri.MakeRelativeUri on the clean side and is
+            // therefore percent-encoded; normalize it back to a plain file system path.
+            var relative = Uri.UnescapeDataString(del.RelativePath).Replace('\\', '/');
+            deleteByPath[relative] = del.Hash;
         }
-        if (deleteHashes.Count == 0) return;
+        if (deleteByPath.Count == 0) return;
 
         // Exclude .patch files from oldFiles — they are patch input, not app files.
         var appFiles = oldFiles
@@ -690,17 +755,33 @@ public class DiffPipeline
         if (appFiles.Count == 0) return;
 
         var hashAlgorithm = new Sha256HashAlgorithm();
+        var failures = new List<Exception>();
         foreach (var file in appFiles)
         {
             if (!File.Exists(file.FullName)) continue;
 
+            var relativePath = GetRelativeDirectory(appPath, file.FullName);
+            var fileName = file.Name.Replace('\\', '/');
+            var relative = string.IsNullOrEmpty(relativePath) ? fileName : relativePath + "/" + fileName;
+            if (!deleteByPath.TryGetValue(relative, out var expectedHash)) continue;
+
             var fileHash = hashAlgorithm.ComputeHash(file.FullName);
-            if (fileHash != null && deleteHashes.Contains(fileHash))
+            if (!string.Equals(fileHash, expectedHash, StringComparison.OrdinalIgnoreCase)) continue;
+
+            try
             {
                 File.SetAttributes(file.FullName, FileAttributes.Normal);
                 File.Delete(file.FullName);
             }
+            catch (Exception ex)
+            {
+                GeneralTracer.Warn($"DiffPipeline: failed to delete obsolete file '{file.FullName}': {ex.Message}");
+                failures.Add(new IOException($"Failed to delete obsolete file '{relative}': {ex.Message}", ex));
+            }
         }
+
+        if (failures.Count > 0)
+            throw new AggregateException("Some obsolete files could not be removed.", failures);
     }
 
     /// <summary>
@@ -731,33 +812,51 @@ public class DiffPipeline
     {
         return Task.Run(() =>
         {
-            var fileManager = new StorageManager();
-            var comparisonResult = fileManager.Compare(appPath, patchPath);
-            foreach (var file in comparisonResult.DifferentNodes)
-            {
-                var extensionName = Path.GetExtension(file.FullName);
-                if (BlackDefaults.DefaultFormats.Contains(extensionName)) continue;
-                if (file.Name.Equals(BundleFileName, StringComparison.OrdinalIgnoreCase)) continue; // container, not installable content
+            // Enumerate the patch tree directly and mirror it by relative path instead of
+            // relying on the storage-layer tree comparison, which pairs files by enumeration
+            // position and can miss new files that share names across subdirectories.
+            var skipDirectory = BlackDefaults.DefaultDirectories;
+            var patchFiles = StorageManager.GetAllFiles(patchPath, skipDirectory);
+            var patchPrefix = patchPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            var hashAlgorithm = new Sha256HashAlgorithm();
 
-                // Compute the relative path by stripping the patch directory prefix.
-                // Using StartsWith + Substring instead of string.Replace to avoid
-                // incorrect replacements when the prefix appears as a substring of
-                // another path component (e.g. "C:\target" vs "C:\target-extra").
-                var patchPrefix = patchPath.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-                var comparison = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal;
-                var relativePart = file.FullName.StartsWith(patchPrefix, comparison)
-                    ? file.FullName.Substring(patchPrefix.Length)
-                    : null;
-                if (relativePart == null)
+            foreach (var file in patchFiles)
+            {
+                if (!file.FullName.StartsWith(patchPrefix, PathComparison))
                 {
                     GeneralTracer.Warn($"CopyUnknownFiles: file {file.FullName} is outside patch directory {patchPath}, skipping.");
                     continue;
                 }
+
+                var relativePart = file.FullName.Substring(patchPrefix.Length);
+                var extensionName = Path.GetExtension(relativePart);
+                // Only patch-system files are excluded. Business content has no extension
+                // blacklist: a new .json/.pdb/.zip has no existing base file a patch could
+                // target, so this copy is its only delivery path.
+                if (extensionName.Equals(PatchExtension, StringComparison.OrdinalIgnoreCase)) continue;
+                if (file.Name.Equals(DeleteListFileName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (file.Name.Equals(BundleFileName, StringComparison.OrdinalIgnoreCase)) continue;
+
                 var targetPath = Path.Combine(appPath, relativePart);
+
+                // Skip unchanged files; copy missing or content-differing ones.
+                if (File.Exists(targetPath))
+                {
+                    try
+                    {
+                        if (string.Equals(hashAlgorithm.ComputeHash(targetPath),
+                                hashAlgorithm.ComputeHash(file.FullName), StringComparison.OrdinalIgnoreCase))
+                            continue;
+                    }
+                    catch (Exception ex)
+                    {
+                        GeneralTracer.Warn($"CopyUnknownFiles: could not hash '{targetPath}', replacing it. {ex.Message}");
+                    }
+                }
+
                 var parentFolder = Directory.GetParent(targetPath);
-                if (parentFolder?.Exists == false)
+                if (parentFolder is { Exists: false })
                     parentFolder.Create();
 
                 // Atomic replace via temp file, same strategy as ApplyPatch.
@@ -797,19 +896,18 @@ public class DiffPipeline
     /// </remarks>
     private static string GetTempDirectory(FileNode file, string targetPath, string patchPath)
     {
-        // Use StartsWith + Substring instead of string.Replace to avoid incorrect
-        // replacements when targetPath is a substring of another path component.
-        // Same approach as CopyUnknownFiles which documents this rationale.
-        var prefix = targetPath.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        var comparison = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-        var tempPath = file.FullName.StartsWith(prefix, comparison)
-            ? file.FullName.Substring(prefix.Length)
-            : string.Empty;
-        if (!string.IsNullOrEmpty(tempPath))
-            tempPath = tempPath.Replace(Path.GetFileName(file.FullName), "").Trim(Path.DirectorySeparatorChar);
-        var tempDir = string.IsNullOrEmpty(tempPath) ? patchPath : Path.Combine(patchPath, tempPath);
+        // Derive the mirror subdirectory path-segment-wise. The previous implementation
+        // used string.Replace(fileName, ""), which also truncated an ancestor directory
+        // whose name contained the file name (e.g. "foo.dll-backup\foo.dll").
+        var prefix = targetPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string relativeDir = string.Empty;
+        if (file.FullName.StartsWith(prefix, PathComparison))
+        {
+            var relative = file.FullName.Substring(prefix.Length);
+            relativeDir = Path.GetDirectoryName(relative) ?? string.Empty;
+        }
+        var tempDir = string.IsNullOrEmpty(relativeDir) ? patchPath : Path.Combine(patchPath, relativeDir);
         Directory.CreateDirectory(tempDir);
         return tempDir;
     }
