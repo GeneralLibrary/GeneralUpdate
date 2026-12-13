@@ -29,7 +29,8 @@ public class ArtifactUploadClientTests
         var result = await Client(handler).UploadAsync(Metadata(), Zip);
         Assert.False(result.Duplicate);
         Assert.True(result.Parsed);
-        Assert.False(result.HashVerified);
+        // No contentSha256 echo = legacy server; acceptance still counts as received.
+        Assert.True(result.HashVerified);
     }
 
     [Theory]
@@ -65,7 +66,7 @@ public class ArtifactUploadClientTests
         var result = await client.UploadAsync(Metadata(), Zip);
         Assert.True(result.Duplicate);
         Assert.False(result.Parsed);
-        Assert.False(result.HashVerified);
+        Assert.True(result.HashVerified);
         Assert.Equal(payloads[0], payloads[1]);
     }
 

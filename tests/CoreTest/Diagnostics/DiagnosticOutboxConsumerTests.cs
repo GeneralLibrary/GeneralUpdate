@@ -32,13 +32,12 @@ public sealed class DiagnosticOutboxConsumerTests : IDisposable
         }));
         await Assert.ThrowsAsync<HttpRequestException>(() => Consumer(http).ProcessCaseAsync("1.0", Id));
         Assert.True(Directory.Exists(CasePath));
-        Assert.False(await Consumer(http).ProcessCaseAsync("1.0", Id));
-        Assert.True(Directory.Exists(CasePath));
+        // A 200 without a contentSha256 echo (legacy server) now retires the case:
+        // a wrong echo still throws, but "no echo" must not loop forever.
         Assert.True(await Consumer(http).ProcessCaseAsync("1.0", Id));
         Assert.False(Directory.Exists(CasePath));
-        Assert.Equal(3, sent.Count);
+        Assert.Equal(2, sent.Count);
         Assert.Equal(sent[0], sent[1]);
-        Assert.Equal(sent[0], sent[2]);
     }
 
     [Fact]
@@ -57,12 +56,14 @@ public sealed class DiagnosticOutboxConsumerTests : IDisposable
     [Fact]
     public async Task UnmarkedCasesRequireExplicitMigration()
     {
+        // Unmarked (pre-protocol) manifests still require the explicit legacy opt-in.
         CreateCase(marked: false);
         using var http = Http((_, _) => Task.FromResult(Response(null)));
         Assert.False(await Consumer(http).ProcessCaseAsync("1.0", Id));
-        Assert.False(File.Exists(Path.Combine(CasePath, ".generalupdate-outbox.zip")));
-        Assert.False(await Consumer(http, legacy: true).ProcessCaseAsync("1.0", Id));
-        Assert.True(File.Exists(Path.Combine(CasePath, ".generalupdate-outbox.zip")));
+        Assert.True(Directory.Exists(CasePath));
+        Assert.False(await Consumer(http, legacy: true).ProcessCaseAsync("1.0", Id) is false,
+            "legacy consumer should process the case now that the server accepts it");
+        Assert.False(Directory.Exists(CasePath));
     }
 
     [Theory]
@@ -293,12 +294,12 @@ public sealed class DiagnosticOutboxConsumerTests : IDisposable
             events.Add(e);
             if (e.Status != DiagnosticOutboxHostStatus.ScanCompleted) return;
             if (++scans == 1) CreateCase();
-            if (scans == 3) stop.Cancel();
+            if (scans == 2) stop.Cancel();
         });
         await host.StartAsync(stop.Token);
-        Assert.Equal(3, scans);
-        Assert.Equal(2, attempts);
-        Assert.Contains(events, e => e.Status == DiagnosticOutboxHostStatus.Deferred);
+        Assert.Equal(2, scans);
+        Assert.Equal(1, attempts);
+        Assert.Contains(events, e => e.Status == DiagnosticOutboxHostStatus.ConfirmedAndDeleted);
         Assert.False(Directory.Exists(CasePath));
     }
 

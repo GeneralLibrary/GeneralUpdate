@@ -303,12 +303,19 @@ namespace GeneralUpdate.Core.Network
             var json = JsonSerializer.Serialize(p, HttpParameterJsonContext.Default.DictionaryStringObject);
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
             await _authProvider.ApplyAuthAsync(req, t).ConfigureAwait(false);
+            // Also apply the global auth provider and extra headers (e.g. X-Tenant-Id)
+            // so version-validation requests carry the same context as reporting.
+            await HttpClientProvider.ApplyAuthAsync(req, t).ConfigureAwait(false);
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(t);
             cts.CancelAfter(_timeout);
-            var r = await HttpClientProvider.Shared.SendAsync(req, cts.Token).ConfigureAwait(false);
+            using var r = await HttpClientProvider.Shared.SendAsync(req, cts.Token).ConfigureAwait(false);
             r.EnsureSuccessStatusCode();
+#if NET5_0_OR_GREATER
+            var rj = await r.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+#else
             var rj = await r.Content.ReadAsStringAsync().ConfigureAwait(false);
+#endif
             var result = JsonSerializer.Deserialize(rj, ti);
             if (result is null)
                 throw new InvalidOperationException(
@@ -351,7 +358,29 @@ namespace GeneralUpdate.Core.Network
             // below, otherwise the documented timeout retry never fires.
             if (ex is TaskCanceledException or TimeoutException or System.IO.IOException) return true;
             if (ex is OperationCanceledException) return false;
-            if (ex is HttpRequestException h && (h.Message ?? "").Contains("timeout", StringComparison.OrdinalIgnoreCase)) return true;
+            if (ex is HttpRequestException h)
+            {
+#if NET5_0_OR_GREATER
+                // A status code means the server answered: transient statuses retry, 4xx does not.
+                if (h.StatusCode.HasValue)
+                {
+                    var code = (int)h.StatusCode.Value;
+                    return code == 408 || code == 429 || code >= 500;
+                }
+#endif
+
+                // No status code: the request never got an HTTP response (connection
+                // reset, DNS failure, TLS error). The transport error is usually wrapped.
+                for (var inner = ex.InnerException; inner != null; inner = inner.InnerException)
+                {
+                    if (inner is System.Net.Sockets.SocketException or System.IO.IOException) return true;
+                }
+
+                var message = h.Message ?? "";
+                return message.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("timed out", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("connection", StringComparison.OrdinalIgnoreCase);
+            }
             return false;
         }
     }

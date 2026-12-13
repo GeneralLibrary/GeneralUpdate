@@ -24,6 +24,12 @@ public sealed class OrderedUpdateReporter : IUpdateReporter
     private readonly TimeSpan _lockTimeout;
 
     /// <summary>
+    /// Consecutive delivery failures after which a stuck queue head is moved to the
+    /// local dead-letter table instead of blocking later events indefinitely.
+    /// </summary>
+    internal const int MaxHeadFailures = 5;
+
+    /// <summary>
     /// Creates an ordered reporter. The operator must confirm that the endpoint supports
     /// the event ID and sequence protocol and that namespaceIdentity identifies the stable
     /// tenant and server database namespace. A successful POST is not capability detection.
@@ -103,8 +109,17 @@ public sealed class OrderedUpdateReporter : IUpdateReporter
             await ReplayLockedAsync(connection, token).ConfigureAwait(false);
     }
 
+    /// <summary>Replays committed events in order, stopping on the first unconfirmed response.</summary>
+    /// <remarks>
+    /// A queue head that the server permanently rejects (4xx, conflict, malformed record)
+    /// would otherwise block every later event forever. After
+    /// <see cref="MaxHeadFailures"/> consecutive failures of the same row, it is moved
+    /// to a local dead-letter table (sequence space is preserved) and replay continues.
+    /// </remarks>
     private async Task ReplayLockedAsync(SqliteConnection connection, CancellationToken token)
     {
+        long? headId = null;
+        int headFailures = 0;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -120,7 +135,37 @@ public sealed class OrderedUpdateReporter : IUpdateReporter
                     payload = reader.GetString(1);
                 }
             }
-            await _sender.SendJsonAsync(payload, token).ConfigureAwait(false);
+
+            if (headId == id) headFailures++;
+            else { headId = id; headFailures = 1; }
+
+            if (headFailures > MaxHeadFailures)
+            {
+                GeneralTracer.Error($"OrderedUpdateReporter: event {id} failed {MaxHeadFailures} consecutive times; moving it to the dead-letter table.");
+                using (var move = connection.CreateCommand())
+                {
+                    move.CommandText = @"INSERT INTO deadletter (payload, failed_at) VALUES ($payload, $failed);
+                        DELETE FROM outbox WHERE id = $id;";
+                    move.Parameters.AddWithValue("$payload", payload);
+                    move.Parameters.AddWithValue("$failed", DateTimeOffset.UtcNow.ToString("O"));
+                    move.Parameters.AddWithValue("$id", id);
+                    move.ExecuteNonQuery();
+                }
+                headId = null;
+                headFailures = 0;
+                continue;
+            }
+
+            try
+            {
+                await _sender.SendJsonAsync(payload, token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                GeneralTracer.Warn($"OrderedUpdateReporter: head event {id} delivery failed ({headFailures}/{MaxHeadFailures}): {ex.Message}");
+                throw;
+            }
+
             using (var command = connection.CreateCommand())
             {
                 command.CommandText = "DELETE FROM outbox WHERE id = $id;";
@@ -128,6 +173,8 @@ public sealed class OrderedUpdateReporter : IUpdateReporter
                 if (command.ExecuteNonQuery() != 1)
                     throw new InvalidDataException("The queued report changed during delivery.");
             }
+            headId = null;
+            headFailures = 0;
         }
     }
 
@@ -157,6 +204,7 @@ public sealed class OrderedUpdateReporter : IUpdateReporter
                         CREATE TABLE IF NOT EXISTS counters (type INTEGER NOT NULL, record_id INTEGER NOT NULL,
                             sequence INTEGER NOT NULL, PRIMARY KEY(type, record_id));
                         CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);
+                        CREATE TABLE IF NOT EXISTS deadletter (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL, failed_at TEXT NOT NULL);
                         INSERT OR IGNORE INTO metadata (id, identity) VALUES (1, $identity);";
                     command.Parameters.AddWithValue("$identity", _identity);
                     command.ExecuteNonQuery();
