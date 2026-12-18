@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using GeneralUpdate.Core.Differential;
 using GeneralUpdate.Core.Models;
+using GeneralUpdate.Differential;
 using GeneralUpdate.Differential.Abstractions;
 using GeneralUpdate.Differential.Differ;
 
@@ -325,7 +326,7 @@ public class DiffPipelineBuilder
             MinSavingsRatio = _minSavingsRatio
         };
 
-        var differ = _differ ?? new BlockHashDiffer();
+        var differ = _differ ?? GeneralDifferential.Create(DifferentialAlgorithm.BlockHash);
         return new DiffPipeline(options, differ, _cleanMatcher, _dirtyMatcher, _progress);
     }
 }
