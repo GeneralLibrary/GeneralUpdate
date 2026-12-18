@@ -8,7 +8,7 @@ namespace GeneralUpdate.Extension.Core;
 /// <summary>
 /// Optional entry-point contract that an extension assembly may implement.
 /// When the host uses an <see cref="IExtensionLoader"/> (e.g. the AssemblyLoadContext-based
-/// GeneralUpdate.Extension.Loader package), the loader looks up the first type implementing
+/// GeneralUpdate.Extension.Loader sample under samples/), the loader looks up the first type implementing
 /// this interface in the extension's main assembly and instantiates it.
 /// </summary>
 public interface IExtensionEntryPoint
@@ -45,7 +45,7 @@ public class LoadedExtension
 /// <summary>
 /// Loads/unloads installed extensions. Host-specific; the default implementation in
 /// <see cref="GeneralUpdate.Extension"/> is a registry-only loader (no assembly isolation).
-/// Use the GeneralUpdate.Extension.Loader package (net8.0) for collectible
+/// Use the GeneralUpdate.Extension.Loader sample project (net8.0, under samples/) for collectible
 /// AssemblyLoadContext-based loading with real unload support.
 /// </summary>
 public interface IExtensionLoader

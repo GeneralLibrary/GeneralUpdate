@@ -137,7 +137,7 @@ public class ExtensionHostBuilder
             _services.AddSingleton<IExtensionCatalog>(sp => new ExtensionCatalog(catalogPath, _options.SideBySideVersions));
 
         // Extension loader (registry-only by default; use the GeneralUpdate.Extension.Loader
-        // package + .ConfigureServices to plug in AssemblyLoadContext-based loading)
+        // sample (samples/) + .ConfigureServices to plug in AssemblyLoadContext-based loading)
         if (!_services.Any(sd => sd.ServiceType == typeof(IExtensionLoader)))
             _services.AddSingleton<IExtensionLoader, RegistryExtensionLoader>();
         

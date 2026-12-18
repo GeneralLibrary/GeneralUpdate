@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <IsPackable>false</IsPackable>
+    <Description>Collectible AssemblyLoadContext-based loader sample for GeneralUpdate.Extension. Copy this project into the host solution (or reference it) to load/unload extensions in isolated load contexts on net8.0+; AssemblyLoadContext is not available on netstandard2.0, which is why it is not part of the main package.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\GeneralUpdate.Extension\GeneralUpdate.Extension.csproj" />
+  </ItemGroup>
+
+</Project>

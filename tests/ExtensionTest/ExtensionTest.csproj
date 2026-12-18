@@ -29,7 +29,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\..\src\GeneralUpdate.Extension\GeneralUpdate.Extension.csproj" />
-        <ProjectReference Include="..\..\src\GeneralUpdate.Extension.Loader\GeneralUpdate.Extension.Loader.csproj" />
+        <ProjectReference Include="..\..\samples\GeneralUpdate.Extension.Loader\GeneralUpdate.Extension.Loader.csproj" />
         <ProjectReference Include="TestExtensionSample\TestExtensionSample.csproj" />
     </ItemGroup>
 
