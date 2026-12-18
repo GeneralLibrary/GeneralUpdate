@@ -91,7 +91,7 @@ public class DiffPipeline
     /// and the default binary differ is <see cref="BlockHashDiffer"/>.
     /// </remarks>
     public DiffPipeline()
-        : this(new DiffPipelineOptions(), new BlockHashDiffer(), null, null, null)
+        : this(new DiffPipelineOptions(), GeneralDifferential.Create(DifferentialAlgorithm.BlockHash), null, null, null)
     {
     }
 
@@ -104,7 +104,7 @@ public class DiffPipeline
     /// the default binary differ algorithm.
     /// </remarks>
     public DiffPipeline(DiffPipelineOptions options)
-        : this(options, new BlockHashDiffer(), null, null, null)
+        : this(options, GeneralDifferential.Create(DifferentialAlgorithm.BlockHash), null, null, null)
     {
     }
 

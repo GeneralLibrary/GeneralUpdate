@@ -16,6 +16,7 @@ using GeneralUpdate.Core.Differential;
 using GeneralUpdate.Core.Pipeline;
 using GeneralUpdate.Core.Network;
 using GeneralUpdate.Core.StartupHealth;
+using GeneralUpdate.Differential;
 using GeneralUpdate.Differential.Differ;
 
 namespace GeneralUpdate.Core;
@@ -629,7 +630,7 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
             return _diffPipelineBuilder.Build();
 
         return new DiffPipelineBuilder()
-            .UseDiffer(new BsdiffDiffer())
+            .UseDiffer(GeneralDifferential.Create(DifferentialAlgorithm.Bsdiff))
             .UseCleanMatcher(new DefaultCleanMatcher())
             .UseDirtyMatcher(new DefaultDirtyMatcher())
             .WithParallelism(2)
