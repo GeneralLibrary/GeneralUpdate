@@ -2,8 +2,10 @@
 
 Collectible [AssemblyLoadContext](https://learn.microsoft.com/dotnet/standard/assembly/unloadability)-based loader for [GeneralUpdate.Extension](https://www.nuget.org/packages/GeneralUpdate.Extension).
 
-`AssemblyLoadContext` is not available on `netstandard2.0`, so this loader ships as a separate
-`net8.0` package. Add it next to `GeneralUpdate.Extension` and plug it into the host builder:
+`AssemblyLoadContext` is not available on `netstandard2.0`, so this loader cannot live in the
+main package and is provided as a separate `net8.0` sample project instead. Copy
+`AssemblyContextExtensionLoader.cs` into the host (or reference this project) and plug it into
+the host builder:
 
 ```csharp
 var host = new ExtensionHostBuilder()

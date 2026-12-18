@@ -4,9 +4,9 @@
     <Project Path="GeneralUpdate.Differential/GeneralUpdate.Differential.csproj" />
     <Project Path="GeneralUpdate.Drivelution/GeneralUpdate.Drivelution.csproj" />
     <Project Path="GeneralUpdate.Extension/GeneralUpdate.Extension.csproj" />
-    <Project Path="GeneralUpdate.Extension.Loader/GeneralUpdate.Extension.Loader.csproj" />
   </Folder>
   <Folder Name="/samples/">
+    <Project Path="../samples/GeneralUpdate.Extension.Loader/GeneralUpdate.Extension.Loader.csproj" />
     <Project Path="../samples/GeneralUpdate.Extension.Samples/GeneralUpdate.Extension.Samples.csproj" />
     <Project Path="../samples/GeneralUpdate.Extension.SmokeTool/GeneralUpdate.Extension.SmokeTool.csproj" />
   </Folder>

@@ -12,7 +12,7 @@ sidebar_position: 5
 > - 依赖解析与 `id@range` 版本约束
 > - CheckForUpdatesAsync 与内置自动更新调度
 > - side-by-side 版本布局、回滚与健康扫描
-> - AssemblyLoadContext 加载器（独立包）的使用与限制
+> - AssemblyLoadContext 加载器（samples 示例项目）的使用与限制
 
 ---
 
@@ -130,10 +130,12 @@ var report = await host.ScanAsync(repair: true);
 ## 8. 扩展加载（AssemblyLoadContext）
 
 `GeneralUpdate.Extension`（netstandard2.0）主包内置 `RegistryExtensionLoader`——只做注册表
-记账，不加载程序集。真正的程序集加载用独立包：
+记账，不加载程序集。真正的程序集加载用 ALC 加载器：参考实现随仓库提供在
+`samples/GeneralUpdate.Extension.Loader/`（不单独发布 NuGet 包），把
+`AssemblyContextExtensionLoader.cs` 复制进宿主项目或直接项目引用：
 
 ```xml
-<PackageReference Include="GeneralUpdate.Extension.Loader" Version="11.0.*" />
+<ProjectReference Include="..\samples\GeneralUpdate.Extension.Loader\GeneralUpdate.Extension.Loader.csproj" />
 ```
 
 ```csharp
@@ -148,7 +150,7 @@ var report = await host.ScanAsync(repair: true);
 - 扩展程序集实现 `IExtensionEntryPoint`（`OnActivateAsync` / `OnDeactivateAsync`），
   激活管线自动实例化并调用。
 - 卸载后做尽力 GC 回收；若宿主代码持有扩展类型/实例的引用，程序集会延迟到引用释放后才真正卸载。
-- `AssemblyLoadContext` 在 netstandard2.0 不可用，因此加载器包目标框架为 net8.0+。
+- `AssemblyLoadContext` 在 netstandard2.0 不可用，因此该加载器目标框架为 net8.0+。
 
 ## 9. 与服务器 API 的约定
 
