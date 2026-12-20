@@ -198,6 +198,12 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
 
             var strategy = new ClientStrategy { CancellationToken = token };
             ConfigureStrategy(strategy);
+            // Discover identity metadata from the install manifest BEFORE the scheduler's
+            // startup recovery: a freshly-updated application relaunches without an IPC
+            // contract, so _configInfo still carries the default ClientVersion here. The
+            // Verifying recovery (MatchesTargetVersion) would then mistake the running
+            // new version for the old one and roll the update back immediately.
+            AppMetadataDiscoverer.Discover(_configInfo);
             strategy.Create(_configInfo);
 
             // Client-side behavioral switch (the updater path keeps its contract value).
