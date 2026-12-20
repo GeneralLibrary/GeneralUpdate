@@ -632,19 +632,32 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         DurableUpdateAttemptStore? journal = null;
         if (useJournal)
         {
+            // Single-flight per installation: if another application instance already owns
+            // an active attempt, this cycle yields (packages/contract belong to it).
             journal = new DurableUpdateAttemptStore(_configInfo.InstallPath);
-            _attemptId = journal.BeginAttempt();
-            _configInfo.TempPath = UpdateStateDirectory.PackagesDirectory(
-                UpdateStateDirectory.ForInstall(_configInfo.InstallPath, _configInfo.StateDirectory), _attemptId);
-            journal.MarkDownloading(_attemptId, _configInfo.LastVersion!, _configInfo.TempPath, downloadPlan.IsForcibly);
+            var active = journal.TryBeginDownloadingAttempt(
+                UpdateStateDirectory.ForInstall(_configInfo.InstallPath, _configInfo.StateDirectory),
+                _configInfo.LastVersion!, downloadPlan.IsForcibly);
+            if (active.Phase != UpdateAttemptPhase.Downloading)
+            {
+                GeneralTracer.Warn($"ClientStrategy: another instance is preparing attempt {active.AttemptId:N}; yielding this update check.");
+                return;
+            }
+            _attemptId = active.AttemptId;
+            _configInfo.TempPath = active.PackageDirectory!;
             _isForcibly = downloadPlan.IsForcibly;
+            // Suppress per-package success reports: the attempt outcome is published
+            // only after health confirmation (update side) or rollback (failure).
+            _configInfo.SuppressPackageSuccessReports = true;
+            _configInfo.BackupDirectory = Path.Combine(_configInfo.InstallPath, StorageManager.BackupRootDirectory,
+                StorageManager.GetBackupDirectoryName() + "-" + _attemptId.ToString("N"));
         }
         else
         {
             _configInfo.TempPath = StorageManager.GetTempDirectory("main_temp");
+            _configInfo.BackupDirectory = Path.Combine(_configInfo.InstallPath, StorageManager.BackupRootDirectory,
+                StorageManager.GetBackupDirectoryName());
         }
-        _configInfo.BackupDirectory = Path.Combine(_configInfo.InstallPath, StorageManager.BackupRootDirectory,
-            StorageManager.GetBackupDirectoryName());
 
         _osStrategy!.Create(_configInfo);
 
@@ -786,6 +799,19 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
             return;
         }
 
+        if (useJournal && journal != null)
+        {
+            // Snapshot BEFORE applying updater packages: a partially failing updater batch
+            // must be able to restore this exact pre-apply state (the same snapshot also
+            // covers the main-app switch, where a rollback intentionally keeps the
+            // successfully applied updater update — the updater is re-downloaded next
+            // cycle because its manifest version never advanced).
+            journal.ReserveSnapshot(_attemptId, _configInfo.BackupDirectory);
+            Backup();
+            journal.BindSnapshot(_attemptId, _configInfo.BackupDirectory);
+            StorageManager.CleanBackup(_configInfo.InstallPath, keepVersions: 3);
+        }
+
         if (uVersions.Count > 0)
         {
             await ApplyUpgradePackagesAsync(uVersions).ConfigureAwait(false);
@@ -809,23 +835,14 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
             await SafeReportUpdateAppliedAsync(hooksCtx, _upgradeRecordId).ConfigureAwait(false);
         }
 
-        if (useJournal && journal != null)
-        {
-            // Backup AFTER download & upgrade-apply: the snapshot captures the install
-            // directory with the upgraded updater, so a rollback only undoes the main
-            // application update and keeps the successfully applied updater update.
-            journal.ReserveSnapshot(_attemptId, _configInfo.BackupDirectory);
-            Backup();
-            journal.BindSnapshot(_attemptId, _configInfo.BackupDirectory);
-            StorageManager.CleanBackup(_configInfo.InstallPath, keepVersions: 3);
-            journal.MarkReady(_attemptId);
-        }
-
-        // Stage the main-app packages for the updater, then let the ready notification
-        // decide between an immediate install and installing at process exit.
+        // Stage the main-app packages for the updater. The contract is published BEFORE
+        // MarkReady so a recovery that sees a Ready attempt can rely on the contract file.
         await SendProcessIpcAsync(cVersions).ConfigureAwait(false);
         if (uVersions.Count == 0)
             await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
+
+        if (useJournal && journal != null)
+            journal.MarkReady(_attemptId);
 
         if (useJournal && journal != null)
         {
@@ -861,13 +878,32 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     /// install decision to the scheduler. Without a scheduler (direct strategy use in
     /// tests) the staged update simply stays ready.
     /// </summary>
+    /// <summary>Exit-install fallback hook, wired by the bootstrap to the scheduler.</summary>
+    internal Action<Guid>? ArmExitFallback { get; set; }
+
     private async Task RaiseReadyAsync()
     {
         var args = new UpdateReadyEventArgs(
             _configInfo!.LastVersion ?? string.Empty, _isForcibly, _configInfo.UpdateLogUrl);
+        // Arm the exit-install fallback BEFORE dispatching: a listener blocking on a
+        // dialog must not leave an exit without an install handler. The immediate path
+        // supersedes it through the same single-flight claim.
+        ArmExitFallback?.Invoke(_attemptId);
         EventManager.Instance.Dispatch(this, args);
         if (_readyCallback != null)
             await _readyCallback(args, _attemptId).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Initializes the OS strategy for recovery-time operations (launching the updater
+    /// from <see cref="AppDomain.ProcessExit"/> or relaunch paths) before the normal
+    /// workflow had a chance to run.
+    /// </summary>
+    internal void InitializeForRecovery()
+    {
+        if (_osStrategy == null)
+            _osStrategy = OsStrategyResolver.Resolve(_customOsStrategy);
+        _osStrategy!.Create(_configInfo!);
     }
 
     /// <summary>

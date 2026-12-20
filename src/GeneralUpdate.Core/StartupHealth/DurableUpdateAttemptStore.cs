@@ -49,16 +49,18 @@ public sealed class DurableUpdateAttemptStore
     public void Begin(Guid attemptId)
     {
         ValidateId(attemptId);
-        WithLock(() =>
-        {
-            var path = StatePath(attemptId);
-            var creationPath = CreationPath(attemptId);
-            if (File.Exists(path) || File.Exists(creationPath))
-                throw new InvalidOperationException($"Update attempt {attemptId} already exists.");
-            using (var creation = new FileStream(creationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                creation.Flush(true);
-            WriteState(path, new AttemptState(attemptId));
-        });
+        WithLock(() => BeginUnlocked(attemptId));
+    }
+
+    private void BeginUnlocked(Guid attemptId)
+    {
+        var path = StatePath(attemptId);
+        var creationPath = CreationPath(attemptId);
+        if (File.Exists(path) || File.Exists(creationPath))
+            throw new InvalidOperationException($"Update attempt {attemptId} already exists.");
+        using (var creation = new FileStream(creationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            creation.Flush(true);
+        WriteState(path, new AttemptState(attemptId));
     }
 
     /// <summary>
@@ -146,8 +148,10 @@ public sealed class DurableUpdateAttemptStore
             var state = ReadState(attemptId);
             if (state.Status != DurableUpdateAttemptStatus.SnapshotBound)
                 throw new InvalidOperationException("Recovery requires an active attempt with a bound snapshot.");
-            if (state.Phase != UpdateAttemptPhase.NotStarted && state.Phase != UpdateAttemptPhase.Verifying)
-                throw new InvalidOperationException($"Recovery is only available while the new version is awaiting health confirmation (current phase {state.Phase}).");
+            if (state.Phase != UpdateAttemptPhase.NotStarted &&
+                state.Phase != UpdateAttemptPhase.Installing &&
+                state.Phase != UpdateAttemptPhase.Verifying)
+                throw new InvalidOperationException($"Recovery is only available while an install was claimed or the new version is awaiting health confirmation (current phase {state.Phase}).");
             if (state.SnapshotPath == null || !Directory.Exists(state.SnapshotPath))
                 throw new DirectoryNotFoundException($"The bound update snapshot is missing: {state.SnapshotPath}");
             if (string.IsNullOrEmpty(state.SnapshotManifestHash))
@@ -208,22 +212,60 @@ public sealed class DurableUpdateAttemptStore
     /// Only valid on a fresh attempt (<see cref="UpdateAttemptPhase.NotStarted"/>).
     /// </summary>
     public void MarkDownloading(Guid attemptId, string targetVersion, string packageDirectory, bool isForcibly)
+        => MarkDownloading(attemptId, targetVersion, packageDirectory, isForcibly, ownerPid: 0);
+
+    /// <summary>
+    /// Marks the attempt as downloading and records the owning process (<paramref name="ownerPid"/>),
+    /// so a racing application instance can tell a live preparation from an interrupted one.
+    /// </summary>
+    public void MarkDownloading(Guid attemptId, string targetVersion, string packageDirectory, bool isForcibly, int ownerPid)
     {
         ValidateId(attemptId);
         if (string.IsNullOrWhiteSpace(targetVersion))
             throw new ArgumentException("A target version is required.", nameof(targetVersion));
         if (string.IsNullOrWhiteSpace(packageDirectory))
             throw new ArgumentException("A package directory is required.", nameof(packageDirectory));
-        WithLock(() =>
+        WithLock(() => MarkDownloadingUnlocked(attemptId, targetVersion, packageDirectory, isForcibly, ownerPid));
+    }
+
+    private void MarkDownloadingUnlocked(Guid attemptId, string targetVersion, string packageDirectory, bool isForcibly, int ownerPid)
+    {
+        var state = ReadState(attemptId);
+        RequirePhase(state, UpdateAttemptPhase.NotStarted);
+        RequireStatus(state, DurableUpdateAttemptStatus.Pending);
+        state.Phase = UpdateAttemptPhase.Downloading;
+        state.TargetVersion = targetVersion;
+        state.PackageDirectory = packageDirectory;
+        state.IsForcibly = isForcibly;
+        state.LauncherPid = ownerPid;
+        WriteState(StatePath(attemptId), state);
+    }
+
+    /// <summary>
+    /// Atomically begins a downloading attempt for this installation: when another
+    /// application instance already owns an active attempt it is returned unchanged
+    /// (the caller must yield this cycle); otherwise a fresh attempt is created with
+    /// this process as its owner. This is the single-flight entry point for concurrent
+    /// update checks.
+    /// </summary>
+    /// <returns>The active attempt record. <see cref="UpdateAttemptPhase.Downloading"/> means
+    /// this call created it; any other phase means an existing attempt was returned.</returns>
+    public DurableUpdateAttemptRecord TryBeginDownloadingAttempt(
+        string stateRoot, string targetVersion, bool isForcibly)
+    {
+        if (string.IsNullOrWhiteSpace(stateRoot))
+            throw new ArgumentException("A state root is required.", nameof(stateRoot));
+        return WithLock(() =>
         {
-            var state = ReadState(attemptId);
-            RequirePhase(state, UpdateAttemptPhase.NotStarted);
-            RequireStatus(state, DurableUpdateAttemptStatus.Pending);
-            state.Phase = UpdateAttemptPhase.Downloading;
-            state.TargetVersion = targetVersion;
-            state.PackageDirectory = packageDirectory;
-            state.IsForcibly = isForcibly;
-            WriteState(StatePath(attemptId), state);
+            var existing = FindActiveAttemptUnlocked();
+            if (existing != null) return existing;
+
+            var attemptId = Guid.NewGuid();
+            BeginUnlocked(attemptId);
+            var packageDirectory = FileSystem.UpdateStateDirectory.PackagesDirectory(stateRoot, attemptId);
+            MarkDownloadingUnlocked(attemptId, targetVersion, packageDirectory, isForcibly,
+                System.Diagnostics.Process.GetCurrentProcess().Id);
+            return ToRecord(ReadState(attemptId));
         });
     }
 
@@ -271,7 +313,8 @@ public sealed class DurableUpdateAttemptStore
     /// deadline after which the update is considered failed. <paramref name="postInstallPathsHash"/>
     /// binds the identity of the post-install path inventory used for exact rollback.
     /// </summary>
-    public void MarkVerifying(Guid attemptId, TimeSpan verificationWindow, string? postInstallPathsHash)
+    public void MarkVerifying(Guid attemptId, TimeSpan verificationWindow, string? postInstallPathsHash,
+        int reportRecordId = 0, int reportRecordType = 0)
     {
         ValidateId(attemptId);
         if (verificationWindow <= TimeSpan.Zero)
@@ -283,6 +326,8 @@ public sealed class DurableUpdateAttemptStore
             state.Phase = UpdateAttemptPhase.Verifying;
             state.VerificationDeadlineTicks = DateTime.UtcNow.Add(verificationWindow).Ticks;
             state.PostInstallPathsHash = postInstallPathsHash;
+            state.ReportRecordId = reportRecordId;
+            state.ReportRecordType = reportRecordType;
             WriteState(StatePath(attemptId), state);
         });
     }
@@ -302,6 +347,13 @@ public sealed class DurableUpdateAttemptStore
                 state.Status == DurableUpdateAttemptStatus.RecoveryCompleted)
                 return false;
             RequirePhase(state, UpdateAttemptPhase.Verifying);
+            if (state.Fence > 0)
+            {
+                // A recovery claim exists: the snapshot is being restored right now and
+                // must not race a commit that would delete it mid-restore.
+                GeneralTracer.Warn($"DurableUpdateAttemptStore: attempt {attemptId} has an active recovery claim; health confirmation rejected.");
+                return false;
+            }
             state.Phase = UpdateAttemptPhase.Committed;
             state.Status = DurableUpdateAttemptStatus.HealthyConfirmed;
             WriteState(StatePath(attemptId), state);
@@ -422,7 +474,9 @@ public sealed class DurableUpdateAttemptStore
     /// through <see cref="UpdateAttemptPhase.Verifying"/>), if any. Corrupt journal files are
     /// skipped with a warning so a single damaged record cannot block startup recovery.
     /// </summary>
-    public DurableUpdateAttemptRecord? FindActiveAttempt()
+    public DurableUpdateAttemptRecord? FindActiveAttempt() => FindActiveAttemptUnlocked();
+
+    private DurableUpdateAttemptRecord? FindActiveAttemptUnlocked()
     {
         if (!Directory.Exists(_directory)) return null;
         DurableUpdateAttemptRecord? active = null;
@@ -635,6 +689,8 @@ public sealed class DurableUpdateAttemptStore
             string? postInstallPathsHash = null;
             int launcherPid = 0;
             bool isForcibly = false;
+            int reportRecordId = 0;
+            int reportRecordType = 0;
             if (journalVersion >= FormatVersion)
             {
                 phase = (UpdateAttemptPhase)reader.ReadInt32();
@@ -653,6 +709,8 @@ public sealed class DurableUpdateAttemptStore
                 }
                 launcherPid = reader.ReadInt32();
                 isForcibly = reader.ReadBoolean();
+                reportRecordId = reader.ReadInt32();
+                reportRecordType = reader.ReadInt32();
             }
             if (stream.Position != stream.Length) throw new InvalidDataException("Unexpected trailing update attempt data.");
             if ((status == DurableUpdateAttemptStatus.Pending) != (snapshotPath == null))
@@ -673,7 +731,9 @@ public sealed class DurableUpdateAttemptStore
                 VerificationDeadlineTicks = verificationDeadlineTicks,
                 PostInstallPathsHash = postInstallPathsHash,
                 LauncherPid = launcherPid,
-                IsForcibly = isForcibly
+                IsForcibly = isForcibly,
+                ReportRecordId = reportRecordId,
+                ReportRecordType = reportRecordType
             };
         }
         catch (EndOfStreamException ex)
@@ -717,6 +777,8 @@ public sealed class DurableUpdateAttemptStore
                         if (state.PostInstallPathsHash != null) writer.Write(state.PostInstallPathsHash);
                         writer.Write(state.LauncherPid);
                         writer.Write(state.IsForcibly);
+                        writer.Write(state.ReportRecordId);
+                        writer.Write(state.ReportRecordType);
                     }
                     writer.Flush();
                 }
@@ -756,7 +818,8 @@ public sealed class DurableUpdateAttemptStore
     private static DurableUpdateAttemptRecord ToRecord(AttemptState state) =>
         new(state.AttemptId, state.Status, state.SnapshotPath, state.Fence, state.ClaimId, state.SnapshotManifestHash,
             state.Phase, state.TargetVersion, state.PackageDirectory, state.VerificationDeadlineTicks,
-            state.PostInstallPathsHash, state.LauncherPid, state.IsForcibly);
+            state.PostInstallPathsHash, state.LauncherPid, state.IsForcibly,
+            state.ReportRecordId, state.ReportRecordType);
 
     internal static bool PathsEqual(string left, string right) =>
         string.Equals(Path.GetFullPath(left), Path.GetFullPath(right),
@@ -786,6 +849,8 @@ public sealed class DurableUpdateAttemptStore
         public string? PostInstallPathsHash { get; set; }
         public int LauncherPid { get; set; }
         public bool IsForcibly { get; set; }
+        public int ReportRecordId { get; set; }
+        public int ReportRecordType { get; set; }
     }
 }
 
@@ -814,7 +879,9 @@ public sealed class DurableUpdateAttemptRecord
         long verificationDeadlineTicks = 0,
         string? postInstallPathsHash = null,
         int launcherPid = 0,
-        bool isForcibly = false)
+        bool isForcibly = false,
+        int reportRecordId = 0,
+        int reportRecordType = 0)
     {
         AttemptId = attemptId;
         Status = status;
@@ -829,6 +896,8 @@ public sealed class DurableUpdateAttemptRecord
         PostInstallPathsHash = postInstallPathsHash;
         LauncherPid = launcherPid;
         IsForcibly = isForcibly;
+        ReportRecordId = reportRecordId;
+        ReportRecordType = reportRecordType;
     }
 
     public Guid AttemptId { get; }
@@ -858,6 +927,12 @@ public sealed class DurableUpdateAttemptRecord
 
     /// <summary>Whether the server marked this update as forced.</summary>
     public bool IsForcibly { get; }
+
+    /// <summary>Update record to report against when the attempt concludes (0 = unknown).</summary>
+    public int ReportRecordId { get; }
+
+    /// <summary>Record type for <see cref="ReportRecordId"/> (0 = unknown).</summary>
+    public int ReportRecordType { get; }
 }
 
 public sealed class DurableUpdateAttemptClaim

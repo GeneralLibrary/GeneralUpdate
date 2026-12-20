@@ -144,6 +144,10 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
 
             _osStrategy!.Create(_configInfo);
 
+            // Journal-managed installs publish outcomes only after health confirmation.
+            if (record != null && record.Phase is UpdateAttemptPhase.Ready or UpdateAttemptPhase.Installing)
+                _configInfo!.SuppressPackageSuccessReports = true;
+
             // Wait for the launching application to exit before touching its files.
             if (record is { LauncherPid: > 0 })
                 await WaitForProcessExitAsync(record.LauncherPid).ConfigureAwait(false);
@@ -260,7 +264,9 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
         }
 
         var window = _configInfo!.StartupHealthTimeout;
-        journal.MarkVerifying(record.AttemptId, window, postInstallHash);
+        journal.MarkVerifying(record.AttemptId, window, postInstallHash,
+            _configInfo.UpdateVersions?.FirstOrDefault()?.RecordId ?? 0,
+            _configInfo.ReportType);
         GeneralTracer.Info($"UpdateStrategy: packages applied; attempt {record.AttemptId:N} is verifying (window {window}).");
 
         if (!_configInfo.LaunchClientAfterUpdate)
@@ -319,7 +325,8 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
                 // launcher-style apps; any other exit is a crash.
                 if (child.ExitCode == 0)
                 {
-                    TryConfirm(journal, record.AttemptId);
+                    if (!TryConfirm(journal, record.AttemptId))
+                        return; // Terminal race (rollback already started) — leave the scene alone.
                     await CommitAsync(journal, TryGetAttempt(journal, record.AttemptId)!).ConfigureAwait(false);
                 }
                 else
@@ -334,9 +341,23 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
             if (current != null && DateTime.UtcNow >= current.VerificationDeadline)
             {
                 GeneralTracer.Warn("UpdateStrategy: verification deadline passed without a health confirmation; rolling back.");
-                await RollBackAsync(journal, record).ConfigureAwait(false);
+                await RollBackAsync(journal, record, stopRunningProcess: child).ConfigureAwait(false);
                 return;
             }
+        }
+    }
+
+    /// <summary>Attempts the health confirmation; returns false when it was rejected.</summary>
+    private static bool TryConfirm(DurableUpdateAttemptStore journal, Guid attemptId)
+    {
+        try
+        {
+            return journal.MarkCommitted(attemptId);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: failed to confirm attempt {attemptId:N}: {ex.Message}");
+            return false;
         }
     }
 
@@ -356,8 +377,23 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
     /// the failed-version marker so the bad version is not reinstalled, reports the failure
     /// and launches the restored old version.
     /// </summary>
-    private async Task RollBackAsync(DurableUpdateAttemptStore journal, DurableUpdateAttemptRecord record)
+    private async Task RollBackAsync(DurableUpdateAttemptStore journal, DurableUpdateAttemptRecord record,
+        System.Diagnostics.Process? stopRunningProcess = null)
     {
+        if (stopRunningProcess is { HasExited: false })
+        {
+            // The unhealthy new version must be stopped before its files are restored —
+            // loaded files block restoration on Windows and the process may keep writing.
+            GeneralTracer.Warn("UpdateStrategy: stopping the unhealthy new version before restoring.");
+            await GracefulExit.ShutdownAsync(stopRunningProcess).ConfigureAwait(false);
+            if (!stopRunningProcess.HasExited)
+            {
+                GeneralTracer.Error("UpdateStrategy: the unhealthy new version could not be stopped; preserving the snapshot for a later recovery.");
+                GeneralTracer.Dispose();
+                return;
+            }
+        }
+
         DurableUpdateAttemptClaim claim;
         try
         {
@@ -373,8 +409,7 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
 
         try
         {
-            RestoreSnapshotExact(record);
-            Environments.SetEnvironmentVariable("UpgradeFail", record.TargetVersion, _configInfo!.InstallPath);
+            SnapshotRestorer.RestoreExact(_configInfo!.InstallPath, record);
             journal.MarkRolledBack(record.AttemptId, claim);
             journal.CleanupAttemptArtifacts(record);
             CaptureDiagnosticFailure("Verify", Download.Reporting.FailureCategory.Startup,
@@ -432,51 +467,6 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
         }
     }
 
-    /// <summary>
-    /// Restores the pre-update snapshot over the installation and removes every path the
-    /// new version introduced (present in the post-install inventory but not in the
-    /// snapshot manifest). Without a snapshot it only reports — nothing can be restored.
-    /// </summary>
-    private void RestoreSnapshotExact(DurableUpdateAttemptRecord record)
-    {
-        var installPath = _configInfo!.InstallPath;
-        if (string.IsNullOrWhiteSpace(record.SnapshotPath) || !Directory.Exists(record.SnapshotPath))
-        {
-            GeneralTracer.Warn("UpdateStrategy: no snapshot available; skipping file restoration (the failure is reported only).");
-            return;
-        }
-
-        GeneralTracer.Warn($"UpdateStrategy: restoring snapshot {record.SnapshotPath} -> {installPath}");
-        StorageManager.Restore(record.SnapshotPath, installPath);
-
-        if (string.IsNullOrEmpty(record.PostInstallPathsHash)) return;
-        var snapshotPaths = new HashSet<string>(
-            DurableUpdateSnapshotManifest.ReadPaths(installPath, record.AttemptId, record.SnapshotManifestHash ?? string.Empty),
-            StringComparer.OrdinalIgnoreCase);
-        var postPaths = PostInstallPathsManifest.Read(installPath, record.AttemptId, record.PostInstallPathsHash);
-        foreach (var relative in postPaths)
-        {
-            if (snapshotPaths.Contains(relative)) continue;
-            var fullPath = Path.Combine(installPath, relative.Replace('/', Path.DirectorySeparatorChar));
-            try
-            {
-                if (File.Exists(fullPath))
-                {
-                    File.SetAttributes(fullPath, FileAttributes.Normal);
-                    File.Delete(fullPath);
-                }
-                else if (Directory.Exists(fullPath))
-                {
-                    StorageManager.DeleteDirectory(fullPath);
-                }
-            }
-            catch (Exception ex)
-            {
-                GeneralTracer.Warn($"UpdateStrategy: failed to remove the introduced path '{relative}': {ex.Message}");
-            }
-        }
-    }
-
     /// <summary>Waits for the launching application to exit so its files are no longer locked.</summary>
     /// <remarks>
     /// Returns after the deadline regardless — the apply pipeline surfaces any lock error
@@ -530,18 +520,6 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
         {
             GeneralTracer.Warn($"UpdateStrategy: failed to read attempt {attemptId:N}: {ex.Message}");
             return null;
-        }
-    }
-
-    private static void TryConfirm(DurableUpdateAttemptStore journal, Guid attemptId)
-    {
-        try
-        {
-            journal.MarkCommitted(attemptId);
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"UpdateStrategy: failed to confirm attempt {attemptId:N}: {ex.Message}");
         }
     }
 

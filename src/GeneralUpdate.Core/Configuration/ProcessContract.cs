@@ -419,5 +419,9 @@ namespace GeneralUpdate.Core.Configuration
         /// </summary>
         [JsonPropertyName("StateDirectory")]
         public string? StateDirectory { get; set; }
+
+        /// <summary>Health-confirmation window (seconds) for the verification phase; 0 keeps the updater default.</summary>
+        [JsonPropertyName("StartupHealthTimeoutSeconds")]
+        public int StartupHealthTimeoutSeconds { get; set; }
     }
 }

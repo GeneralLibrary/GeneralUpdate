@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -85,6 +86,19 @@ internal static class PostInstallPathsManifest
         return paths;
     }
 
+    /// <summary>Subtrees excluded from the inventory: update infrastructure and logs must
+    /// never be pruned by a rollback (the snapshot/journal live under ".backups").</summary>
+    private static readonly string[] ExcludedDirectories =
+    {
+        GeneralUpdate.Core.FileSystem.StorageManager.BackupRootDirectory, // ".backups"
+        "Logs",
+    };
+
+    private static bool IsExcluded(string relativeDirectory) =>
+        ExcludedDirectories.Any(excluded =>
+            relativeDirectory.Equals(excluded, StringComparison.OrdinalIgnoreCase) ||
+            relativeDirectory.StartsWith(excluded + "/", StringComparison.OrdinalIgnoreCase));
+
     private static void Capture(string directory, string relativeDirectory, List<string> paths)
     {
         foreach (var entry in Directory.GetFileSystemEntries(directory))
@@ -94,7 +108,10 @@ internal static class PostInstallPathsManifest
             var attributes = File.GetAttributes(entry);
             if ((attributes & FileAttributes.Directory) != 0)
             {
-                paths.Add(relativePath);
+                if (IsExcluded(relativePath)) continue;
+                // Only files are inventoried: a rollback removes files, and an
+                // introduced empty directory is harmless. This also keeps the
+                // snapshot diff strictly file-based.
                 Capture(entry, relativePath, paths);
             }
             else

@@ -219,6 +219,7 @@ namespace GeneralUpdate.Core.Configuration
             processInfo.DiagnosticUploadFormFields = source.DiagnosticUploadEnabled ? source.DiagnosticUploadFormFields : null;
             processInfo.DiagnosticEventLogWindowSeconds = (int)source.DiagnosticEventLogWindow.TotalSeconds;
             processInfo.StateDirectory = source.StateDirectory;
+            processInfo.StartupHealthTimeoutSeconds = (int)source.StartupHealthTimeout.TotalSeconds;
             return processInfo;
         }
     }

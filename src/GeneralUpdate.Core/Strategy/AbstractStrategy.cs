@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -338,6 +338,12 @@ namespace GeneralUpdate.Core.Strategy
                     var report = recordStatuses[recordId];
                     if (report.Status == ReportType.Failure)
                         HasReportedPackageFailures = true;
+                    // Journal-managed installs publish outcomes only after the health
+                    // confirmation (committed) or rollback (failure) concludes — a package
+                    // applied today must not be reported successful before the new version
+                    // is known to start.
+                    if (report.Status == ReportType.Success && _configinfo.SuppressPackageSuccessReports)
+                        continue;
                     // Push records are created lazily on the server; a missing record id cannot be routed.
                     if (_configinfo.ReportType == 2 && recordId <= 0)
                         continue;

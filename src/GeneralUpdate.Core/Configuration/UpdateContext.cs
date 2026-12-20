@@ -187,4 +187,11 @@ public class UpdateContext : UpdateConfiguration
     ///     Computed from <see cref="Option.DiffMode" />, defaults to <see cref="Configuration.DiffMode.Serial" />.
     /// </summary>
     public DiffMode DiffMode { get; set; } = DiffMode.Serial;
+
+    /// <summary>
+    ///     Internal: when a journal-managed install is in progress, per-package success
+    ///     reports are suppressed — the attempt outcome is published only after the
+    ///     health confirmation (committed) or rollback (failure) concludes.
+    /// </summary>
+    internal bool SuppressPackageSuccessReports { get; set; }
 }

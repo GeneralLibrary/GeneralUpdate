@@ -36,9 +36,17 @@ public sealed class UpdateReadyEventArgs : EventArgs
     /// <summary>The update log URL configured for this application, when available.</summary>
     public string? UpdateLogUrl { get; }
 
+    private bool _installNow;
+
     /// <summary>
     /// Set to <c>true</c> by a handler to install immediately; left <c>false</c> (default)
-    /// the update installs at process exit.
+    /// the update installs at process exit. The decision is sticky: once any handler
+    /// requested an immediate install, a later handler cannot reset it (all handlers
+    /// share the same arguments object and the documented contract is "any handler").
     /// </summary>
-    public bool InstallNow { get; set; }
+    public bool InstallNow
+    {
+        get => _installNow;
+        set { if (value) _installNow = true; }
+    }
 }

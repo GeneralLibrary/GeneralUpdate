@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -34,43 +34,37 @@ public sealed class PersistentUpdateReporter : IUpdateReporter
     public bool HasPending => PendingFiles().Length > 0;
 
     /// <summary>
-    /// Persists the report without sending. Use together with <see cref="ReplayAsync"/>
-    /// when the caller must not block on network I/O.
+    /// Persists the report without sending and without contending with the replay lock:
+    /// file names are timestamp+GUID so concurrent enqueues cannot collide, and a slow
+    /// replay holding the delivery lock can never delay (or lose) a subsequent report.
+    /// Use together with <see cref="ReplayAsync"/> when the caller must not block on
+    /// network I/O.
     /// </summary>
-    public async Task EnqueueAsync(UpdateReport report, CancellationToken token = default)
+    public Task EnqueueAsync(UpdateReport report, CancellationToken token = default)
     {
         if (report == null) throw new ArgumentNullException(nameof(report));
-        using (await AcquireLockAsync(token).ConfigureAwait(false))
+        Directory.CreateDirectory(_directory);
+        // Timestamp-first ordering keeps the queue order stable (legacy numeric-only
+        // names sort before these), and the GUID suffix makes CreateNew collision-free.
+        var name = DateTime.UtcNow.Ticks.ToString("D19", CultureInfo.InvariantCulture)
+            + "-" + Guid.NewGuid().ToString("N") + ".json";
+        var path = Path.Combine(_directory, name);
+        var temp = Path.Combine(_directory, Guid.NewGuid().ToString("N") + ".tmp");
+        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(report, UpdateReportJsonContext.Default.UpdateReport));
+        try
         {
-            var files = PendingFiles();
-            long sequence = 1;
-            for (var i = files.Length - 1; i >= 0; i--)
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                // A foreign/non-numeric file dropped into the queue directory must not
-                // paralyse the pipeline — skip it for sequence derivation (replay skips it too).
-                if (long.TryParse(Path.GetFileNameWithoutExtension(files[i]), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
-                {
-                    sequence = checked(parsed + 1);
-                    break;
-                }
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(true);
             }
-            var path = Path.Combine(_directory, sequence.ToString("D20", CultureInfo.InvariantCulture) + ".json");
-            var temp = Path.Combine(_directory, Guid.NewGuid().ToString("N") + ".tmp");
-            try
-            {
-                var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(report, UpdateReportJsonContext.Default.UpdateReport));
-                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    stream.Write(bytes, 0, bytes.Length);
-                    stream.Flush(true);
-                }
-                File.Move(temp, path);
-            }
-            finally
-            {
-                if (File.Exists(temp)) File.Delete(temp);
-            }
+            File.Move(temp, path);
         }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+        return Task.CompletedTask;
     }
 
     /// <summary>Persists the report before attempting to send the ordered queue.</summary>

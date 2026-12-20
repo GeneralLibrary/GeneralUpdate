@@ -142,6 +142,9 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
             if (record?.Phase != StartupHealth.UpdateAttemptPhase.Verifying) return false;
             if (!journal.MarkCommitted(record.AttemptId)) return false;
             journal.CleanupAttemptArtifacts(record);
+            // Report the confirmed success in the background (at-least-once through
+            // the write-ahead reporter) without blocking the host's readiness call.
+            _ = ReportAttemptOutcomeAsync(record, Download.Reporting.UpdateStatus.Success);
             GeneralTracer.Info($"GeneralUpdateBootstrap: attempt {record.AttemptId:N} confirmed healthy by the host.");
             return true;
         }
@@ -149,6 +152,27 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
         {
             GeneralTracer.Warn($"GeneralUpdateBootstrap: ConfirmHealthy failed: {ex.Message}");
             return false;
+        }
+    }
+
+    private Download.Reporting.IUpdateReporter? _resolvedReporter;
+
+    /// <summary>Reports a concluded attempt outcome (fire-and-forget; failures are logged).</summary>
+    private async Task ReportAttemptOutcomeAsync(StartupHealth.DurableUpdateAttemptRecord record,
+        Download.Reporting.UpdateStatus status)
+    {
+        if (record.ReportRecordId <= 0) return;
+        var reporter = _resolvedReporter;
+        if (reporter == null) return;
+        try
+        {
+            await reporter.ReportAsync(
+                new Download.Reporting.UpdateReport(record.ReportRecordId, (int)status, record.ReportRecordType),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"GeneralUpdateBootstrap: attempt outcome report failed: {ex.Message}");
         }
     }
 
@@ -174,6 +198,10 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
 
             var strategy = new ClientStrategy { CancellationToken = token };
             ConfigureStrategy(strategy);
+            strategy.Create(_configInfo);
+
+            // Client-side behavioral switch (the updater path keeps its contract value).
+            _configInfo.LaunchClientAfterUpdate = GetOption(Option.LaunchClientAfterUpdate);
 
             var diagnosticUploader = CreateDiagnosticUploader();
             strategy.DiagnosticUploader = diagnosticUploader;
@@ -491,6 +519,9 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
                     ? TimeSpan.FromSeconds(processInfo.DiagnosticEventLogWindowSeconds)
                     : TimeSpan.FromHours(24),
                 StateDirectory = processInfo.StateDirectory,
+                StartupHealthTimeout = processInfo.StartupHealthTimeoutSeconds > 0
+                    ? TimeSpan.FromSeconds(processInfo.StartupHealthTimeoutSeconds)
+                    : TimeSpan.FromSeconds(120),
                 Files = processInfo.Files ?? BlackDefaults.DefaultFiles,
                 Formats = processInfo.Formats ?? BlackDefaults.DefaultFormats,
                 Directories = processInfo.Directories ?? BlackDefaults.DefaultDirectories
@@ -559,6 +590,7 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
         if (reporter is Download.Reporting.HttpUpdateReporter httpReporter)
             httpReporter.ReportUrl = _configInfo.ReportUrl;
         roleStrategy.Reporter = reporter;
+        _resolvedReporter = reporter;
 
         var diffPipeline = BuildDiffPipeline();
 

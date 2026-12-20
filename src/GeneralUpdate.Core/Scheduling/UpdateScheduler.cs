@@ -87,6 +87,9 @@ internal sealed class UpdateScheduler
     {
         await ReplayReportsAsync().ConfigureAwait(false);
         FlushDiagnostics();
+        // Recovery relaunches the updater and rollback paths resolve application paths
+        // through the OS strategy — initialize it before any recovery decision.
+        _strategy.InitializeForRecovery();
         if (!await RecoverOnStartupAsync().ConfigureAwait(false))
             return;
 
@@ -154,12 +157,20 @@ internal sealed class UpdateScheduler
         switch (record.Phase)
         {
             case UpdateAttemptPhase.Downloading:
+                // A Downloading record owned by a still-running instance is a live
+                // preparation, not an interruption — yield this cycle instead of
+                // deleting its packages out from under it.
+                if (record.LauncherPid > 0 && ProcessAlive(record.LauncherPid))
+                {
+                    GeneralTracer.Info($"UpdateScheduler: attempt {record.AttemptId:N} is being prepared by process {record.LauncherPid}; yielding this cycle.");
+                    return false;
+                }
                 // The previous run died mid-download; nothing was installed — start over.
                 Abandon(record);
                 return true;
 
             case UpdateAttemptPhase.Ready:
-                if (PackagesIntact(record))
+                if (PackagesIntact(record) && ContractFileExists())
                 {
                     GeneralTracer.Info($"UpdateScheduler: attempt {record.AttemptId:N} is still ready; re-raising the ready notification.");
                     var args = new UpdateReadyEventArgs(record.TargetVersion ?? string.Empty, record.IsForcibly, _configInfo.UpdateLogUrl);
@@ -170,6 +181,8 @@ internal sealed class UpdateScheduler
                         ArmExitHook(record, record.AttemptId);
                     return false;
                 }
+                // Missing packages or a missing contract — the staged install cannot be
+                // applied as-is (nothing was installed yet); start over.
                 Abandon(record);
                 return true;
 
@@ -184,10 +197,10 @@ internal sealed class UpdateScheduler
                     RequestExit();
                     return false;
                 }
-                // The updater consumed the contract but never reached Verifying — the
-                // staged version list is unrecoverable. Abandon and re-check; the next
-                // check sees the update again (the manifest version never advanced).
-                Abandon(record);
+                // The updater consumed the contract but never reached Verifying — it may
+                // have applied files partially, so the bound snapshot is the only recovery
+                // copy. Restore it in this process instead of abandoning the attempt.
+                await RollBackInProcessAsync(record).ConfigureAwait(false);
                 return true;
 
             case UpdateAttemptPhase.Verifying:
@@ -202,38 +215,39 @@ internal sealed class UpdateScheduler
     {
         if (!MatchesTargetVersion(record.TargetVersion))
         {
-            // This process runs the pre-update version: the rollback already happened on
-            // disk (or the new version never started). Close the attempt and continue.
-            try
-            {
-                if (_journal.FinalizeRolledBack(record.AttemptId))
-                    _journal.CleanupAttemptArtifacts(record);
-            }
-            catch (Exception ex)
-            {
-                GeneralTracer.Warn($"UpdateScheduler: failed to finalize rollback of attempt {record.AttemptId:N}: {ex.Message}");
-            }
+            // This process runs the pre-update version — but that alone does not prove the
+            // snapshot was fully restored (a rollback can be interrupted mid-copy). Resume
+            // the fenced restoration and finalize only after it succeeds.
+            await RollBackInProcessAsync(record).ConfigureAwait(false);
             return true;
         }
 
         if (DateTime.UtcNow >= record.VerificationDeadline)
         {
-            // The new version failed to confirm its health in time — roll back through
-            // the updater, which owns snapshot restoration.
-            RequestRollback(record);
-            return false;
+            // The new version failed to confirm its health in time — restore the snapshot
+            // in this process (this process owns the recovery claim; the original updater
+            // contract was already consumed).
+            await RollBackInProcessAsync(record).ConfigureAwait(false);
+            return true;
         }
 
-        await RunStartupVerificationAsync(record).ConfigureAwait(false);
-        return false;
+        var confirmed = await RunStartupVerificationAsync(record).ConfigureAwait(false);
+        // A still-staged verification (automatic grace-period confirmation pending) ends
+        // this scheduling cycle; a completed one resumes the normal flow.
+        return confirmed;
     }
 
-    private async Task RunStartupVerificationAsync(DurableUpdateAttemptRecord record)
+    /// <summary>
+    /// Runs the startup self-check. Returns <c>true</c> when the attempt reached a
+    /// terminal outcome in this call (commit or rollback) and normal scheduling may
+    /// resume; <c>false</c> when confirmation is still pending (automatic grace period).
+    /// </summary>
+    private async Task<bool> RunStartupVerificationAsync(DurableUpdateAttemptRecord record)
     {
         if (!_startupVerificationEnabled)
         {
             GeneralTracer.Info($"UpdateScheduler: startup verification is disabled; the host confirms attempt {record.AttemptId:N} via ConfirmHealthy().");
-            return;
+            return false;
         }
 
         if (_healthHooks != null)
@@ -253,11 +267,11 @@ internal sealed class UpdateScheduler
 
             if (!healthy)
             {
-                RequestRollback(record);
-                return;
+                await RollBackInProcessAsync(record).ConfigureAwait(false);
+                return true;
             }
-            Confirm(record);
-            return;
+            await Confirm(record).ConfigureAwait(false);
+            return true;
         }
 
         // No hooks registered: confirm automatically once the application survives the
@@ -273,12 +287,13 @@ internal sealed class UpdateScheduler
             {
                 return;
             }
-            Confirm(record);
+            await Confirm(record).ConfigureAwait(false);
         });
+        return false;
     }
 
     /// <summary>Confirms the verifying attempt as committed and removes its artifacts.</summary>
-    private void Confirm(DurableUpdateAttemptRecord record)
+    private async Task Confirm(DurableUpdateAttemptRecord record)
     {
         try
         {
@@ -288,6 +303,7 @@ internal sealed class UpdateScheduler
             if (_journal.MarkCommitted(record.AttemptId))
             {
                 _journal.CleanupAttemptArtifacts(current);
+                await ReportAttemptOutcomeAsync(current, Download.Reporting.UpdateStatus.Success).ConfigureAwait(false);
                 GeneralTracer.Info($"UpdateScheduler: attempt {record.AttemptId:N} committed after the new version stayed healthy.");
             }
         }
@@ -365,20 +381,73 @@ internal sealed class UpdateScheduler
 
     // ══════════════════════════ Rollback request ══════════════════════════
 
-    /// <summary>Claims the fenced recovery and launches the updater, which restores the snapshot.</summary>
-    private void RequestRollback(DurableUpdateAttemptRecord record)
+    /// <summary>
+    /// Claims the fenced recovery and restores the pre-update snapshot **in this process**
+    /// (this process owns the recovery claim; the original updater contract was already
+    /// consumed, so a relaunched updater could not obtain installation context). Reports
+    /// the rollback failure and never throws.
+    /// </summary>
+    private async Task RollBackInProcessAsync(DurableUpdateAttemptRecord record)
     {
+        DurableUpdateAttemptClaim claim;
         try
         {
-            _journal.ClaimRecovery(record.AttemptId, record.Fence);
+            claim = _journal.ClaimRecovery(record.AttemptId, record.Fence);
         }
         catch (Exception ex)
         {
             GeneralTracer.Warn($"UpdateScheduler: could not claim rollback for attempt {record.AttemptId:N}: {ex.Message}");
             return;
         }
-        LaunchUpdaterSync();
-        RequestExit();
+
+        try
+        {
+            SnapshotRestorer.RestoreExact(_configInfo.InstallPath, record);
+            _journal.MarkRolledBack(record.AttemptId, claim);
+            _journal.CleanupAttemptArtifacts(record);
+            await ReportAttemptOutcomeAsync(record, Download.Reporting.UpdateStatus.Failure).ConfigureAwait(false);
+            GeneralTracer.Info($"UpdateScheduler: attempt {record.AttemptId:N} rolled back to the pre-update snapshot.");
+        }
+        catch (Exception ex)
+        {
+            // Preserve the scene: the snapshot stays on disk for a later recovery.
+            GeneralTracer.Error($"UpdateScheduler: rollback of attempt {record.AttemptId:N} failed; preserving the scene.", ex);
+        }
+    }
+
+    private async Task ReportAttemptOutcomeAsync(DurableUpdateAttemptRecord record, Download.Reporting.UpdateStatus status)
+    {
+        if (record.ReportRecordId <= 0) return;
+        if (record.ReportRecordType == 2 && record.ReportRecordId <= 0) return;
+        try
+        {
+            await _strategy.Reporter.ReportAsync(
+                new Download.Reporting.UpdateReport(record.ReportRecordId, (int)status, record.ReportRecordType),
+                _cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateScheduler: attempt outcome report failed: {ex.Message}");
+        }
+    }
+
+    private static bool ProcessAlive(int pid)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return process != null && !process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false; // already exited
+        }
+        catch (Exception ex)
+        {
+            // Access denied etc. — treat as alive (conservative: never delete a live owner's packages).
+            GeneralTracer.Warn($"UpdateScheduler: could not probe process {pid}, assuming alive: {ex.Message}");
+            return true;
+        }
     }
 
     // ══════════════════════════ Check cycles ══════════════════════════
