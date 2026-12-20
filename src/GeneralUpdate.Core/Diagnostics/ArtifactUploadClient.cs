@@ -41,7 +41,7 @@ public sealed class ArtifactUploadClient
     public ArtifactUploadClient(HttpClient client, Uri endpoint,
         IReadOnlyDictionary<string, string>? extraHeaders = null,
         IReadOnlyDictionary<string, string>? extraFormFields = null,
-        long maxZipBytes = 19 * 1024 * 1024)
+        long maxZipBytes = DiagnosticBundleBuilder.MaxBundleBytes)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _endpoint = endpoint ?? throw new ArgumentNullException(nameof(endpoint));

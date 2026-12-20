@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -227,24 +226,8 @@ public sealed class OrderedUpdateReporter : IUpdateReporter
         }
     }
 
-    private async Task<FileStream> AcquireLockAsync(CancellationToken token)
-    {
-        Directory.CreateDirectory(_directory);
-        var started = Stopwatch.StartNew();
-        while (true)
-        {
-            token.ThrowIfCancellationRequested();
-            try
-            {
-                return new FileStream(Path.Combine(_directory, "ordered-reports.lock"), FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException) when (started.Elapsed < _lockTimeout)
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(100), token).ConfigureAwait(false);
-            }
-        }
-    }
+    private Task<FileStream> AcquireLockAsync(CancellationToken token)
+        => ReportQueueLock.AcquireAsync(_directory, "ordered-reports.lock", _lockTimeout, token);
 
     private static string Identity(string endpoint, string scope)
     {

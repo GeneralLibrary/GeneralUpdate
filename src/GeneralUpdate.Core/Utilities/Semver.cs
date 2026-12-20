@@ -82,7 +82,7 @@ public static class Semver
         if (aHasPre != bHasPre) return aHasPre ? -1 : 1;
         if (!aHasPre) return 0;
 
-        return ComparePreReleaseIdentifiers(parsedA.PreRelease, parsedB.PreRelease);
+        return Semver.ComparePreReleaseIdentifiers(parsedA.PreRelease, parsedB.PreRelease);
     }
 
     /// <summary>
@@ -203,7 +203,7 @@ public static class Semver
         return false;
     }
 
-    private static int ComparePreReleaseIdentifiers(string preA, string preB)
+    internal static int ComparePreReleaseIdentifiers(string preA, string preB)
     {
         var idsA = preA.Split('.');
         var idsB = preB.Split('.');
@@ -218,7 +218,7 @@ public static class Semver
         return idsA.Length.CompareTo(idsB.Length);
     }
 
-    private static int ComparePreReleaseId(string idA, string idB)
+    internal static int ComparePreReleaseId(string idA, string idB)
     {
         var aIsNumeric = long.TryParse(idA, out var numA);
         var bIsNumeric = long.TryParse(idB, out var numB);
@@ -297,7 +297,7 @@ public readonly struct SemVersion : IComparable<SemVersion>, IEquatable<SemVersi
         if (aHasPre != bHasPre) return aHasPre ? -1 : 1;
         if (!aHasPre) return 0;
 
-        return ComparePreReleaseIdentifiers(PreRelease, other.PreRelease);
+        return Semver.ComparePreReleaseIdentifiers(PreRelease, other.PreRelease);
     }
 
     #endregion
@@ -348,31 +348,6 @@ public readonly struct SemVersion : IComparable<SemVersion>, IEquatable<SemVersi
 
     #endregion
 
-    private static int ComparePreReleaseIdentifiers(string preA, string preB)
-    {
-        var idsA = preA.Split('.');
-        var idsB = preB.Split('.');
-        var minLen = Math.Min(idsA.Length, idsB.Length);
-
-        for (var i = 0; i < minLen; i++)
-        {
-            var result = ComparePreReleaseId(idsA[i], idsB[i]);
-            if (result != 0) return result;
-        }
-
-        return idsA.Length.CompareTo(idsB.Length);
-    }
-
-    private static int ComparePreReleaseId(string idA, string idB)
-    {
-        var aIsNumeric = long.TryParse(idA, out var numA);
-        var bIsNumeric = long.TryParse(idB, out var numB);
-
-        if (aIsNumeric && bIsNumeric) return numA.CompareTo(numB);
-        if (aIsNumeric) return -1;
-        if (bIsNumeric) return 1;
-        return string.Compare(idA, idB, StringComparison.Ordinal);
-    }
 }
 
 /// <summary>

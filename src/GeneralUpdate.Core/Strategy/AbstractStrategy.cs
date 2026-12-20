@@ -31,7 +31,7 @@ namespace GeneralUpdate.Core.Strategy
     /// <para>
     /// <b>Pipeline Execution Loop (<see cref="ExecuteAsync"/>):</b>
     /// <list type="number">
-    ///   <item><description>Iterates through the <c>_configinfo.UpdateVersions</c> collection, processing each update version one by one.</description></item>
+    ///   <item><description>Iterates through the <c>_configInfo.UpdateVersions</c> collection, processing each update version one by one.</description></item>
     ///   <item><description>Calls <see cref="CreatePipelineContext"/> to build the pipeline context, which contains key parameters such as
     ///   the archive path, hash value, format encoding, source path, and patch configuration.</description></item>
     ///   <item><description>Calls <see cref="BuildPipeline"/> (abstract method, implemented by subclasses) to obtain the middleware builder.</description></item>
@@ -49,7 +49,7 @@ namespace GeneralUpdate.Core.Strategy
     /// </remarks>
     public abstract class AbstractStrategy : IStrategy, ICancellableWorkflow
     {
-        private const string Patchs = "patchs";
+        private const string Patches = "patchs";
 
         /// <summary>Guard against re-entrant <see cref="ExecuteAsync"/> calls.</summary>
         private int _executing;
@@ -70,7 +70,7 @@ namespace GeneralUpdate.Core.Strategy
         /// Global configuration information containing parameters such as update package path, temporary directory, report URL, and version list.
         /// Initialized by the <see cref="Create"/> method and used by the pipeline execution loop.
         /// </summary>
-        protected UpdateContext _configinfo = new();
+        protected UpdateContext _configInfo = new();
 
         /// <summary>
         /// Gets or sets the lifecycle hooks. Injected by the bootstrap to execute custom logic before and after updates.
@@ -130,7 +130,7 @@ namespace GeneralUpdate.Core.Strategy
         /// <para>
         /// <b>Pipeline Execution Loop Details:</b>
         /// <list type="number">
-        ///   <item><description><b>Iterate Versions:</b> Retrieves <see cref="VersionEntry"/> objects one by one from <c>_configinfo.UpdateVersions</c>.</description></item>
+        ///   <item><description><b>Iterate Versions:</b> Retrieves <see cref="VersionEntry"/> objects one by one from <c>_configInfo.UpdateVersions</c>.</description></item>
         ///   <item><description><b>Build Context:</b> Calls <see cref="CreatePipelineContext"/> to create a
         ///   <see cref="PipelineContext"/> containing key parameters such as the archive path (composed of <c>TempPath</c> and the version name),
         ///   hash value, compression format, source path, and patch configuration.</description></item>
@@ -173,13 +173,13 @@ namespace GeneralUpdate.Core.Strategy
                 var recordStatuses = new Dictionary<int, UpdateReport>();
                 var reportOrder = new List<int>();
                 var rollbackFailures = new HashSet<int>();
-                patchRoot = StorageManager.GetTempDirectory(Patchs);
+                patchRoot = StorageManager.GetTempDirectory(Patches);
 
                 // Track the highest version already applied via full-package fallback,
                 // so subsequent chain packages covered by that version are skipped.
                 SemVersion? fallbackEffectiveVersion = null;
 
-                foreach (var version in _configinfo.UpdateVersions)
+                foreach (var version in _configInfo.UpdateVersions)
                 {
                     CancellationToken.ThrowIfCancellationRequested();
 
@@ -195,7 +195,7 @@ namespace GeneralUpdate.Core.Strategy
                         GeneralTracer.Info($"AbstractStrategy.ExecuteAsync: skipping {version.Version} ({version.Name}) — already covered by fallback full package v{fallbackEffectiveVersion}.");
                         if (!recordStatuses.ContainsKey(version.RecordId))
                         {
-                            recordStatuses.Add(version.RecordId, new UpdateReport(version.RecordId, ReportType.Success, _configinfo.ReportType));
+                            recordStatuses.Add(version.RecordId, new UpdateReport(version.RecordId, ReportType.Success, _configInfo.ReportType));
                             reportOrder.Add(version.RecordId);
                         }
                         continue;
@@ -241,18 +241,18 @@ namespace GeneralUpdate.Core.Strategy
                         // The fallback full package carries its own format/password metadata
                         // (it is an independent server package and may differ from the chain's).
                         var fallbackContext = new PipelineContext();
-                        var fallbackFormat = FormatExtensions.FromExtension(version.FallbackFullFormat, _configinfo.Format);
+                        var fallbackFormat = FormatExtensions.FromExtension(version.FallbackFullFormat, _configInfo.Format);
                         // Building the context and the pipeline is part of the fallback, too: an
                         // undecryptable fallback password or a malformed entry must fail through
                         // the handler below (reported, and rolled back when nothing has been
                         // applied yet) instead of escaping past it.
                         try
                         {
-                            fallbackContext.Add("ZipFilePath", Path.Combine(_configinfo.TempPath,
+                            fallbackContext.Add("ZipFilePath", Path.Combine(_configInfo.TempPath,
                                 FormatExtensions.NormalizeArchiveFileName(version.FallbackFullName, fallbackFormat)));
                             fallbackContext.Add("Hash", version.FallbackFullHash);
                             fallbackContext.Add("Format", fallbackFormat);
-                            fallbackContext.Add("Encoding", _configinfo.Encoding);
+                            fallbackContext.Add("Encoding", _configInfo.Encoding);
                             fallbackContext.Add("Password", ResolvePackagePassword(
                                 version.FallbackFullPassword, fallbackFormat, version.IsPasswordPlaintext));
                             fallbackContext.Add("SourcePath", ResolveTargetPath(version));
@@ -323,8 +323,8 @@ namespace GeneralUpdate.Core.Strategy
                             if (!recordStatuses.ContainsKey(version.RecordId))
                                 reportOrder.Add(version.RecordId);
                             recordStatuses[version.RecordId] = status == ReportType.Failure
-                                ? FailureReports.Create(version.RecordId, _configinfo.ReportType, failureCategory)
-                                : new UpdateReport(version.RecordId, status, _configinfo.ReportType);
+                                ? FailureReports.Create(version.RecordId, _configInfo.ReportType, failureCategory)
+                                : new UpdateReport(version.RecordId, status, _configInfo.ReportType);
                         }
 
                         // Delete only this version's zip file — other AppType packages
@@ -342,16 +342,16 @@ namespace GeneralUpdate.Core.Strategy
                     // confirmation (committed) or rollback (failure) concludes — a package
                     // applied today must not be reported successful before the new version
                     // is known to start.
-                    if (report.Status == ReportType.Success && _configinfo.SuppressPackageSuccessReports)
+                    if (report.Status == ReportType.Success && _configInfo.SuppressPackageSuccessReports)
                         continue;
                     // Push records are created lazily on the server; a missing record id cannot be routed.
-                    if (_configinfo.ReportType == 2 && recordId <= 0)
+                    if (_configInfo.ReportType == 2 && recordId <= 0)
                         continue;
                     try
                     {
                         await Reporter.ReportAsync(report).ConfigureAwait(false);
                         if (rollbackFailures.Contains(recordId))
-                            await Reporter.ReportAsync(FailureReports.Create(recordId, _configinfo.ReportType, FailureCategory.Rollback)).ConfigureAwait(false);
+                            await Reporter.ReportAsync(FailureReports.Create(recordId, _configInfo.ReportType, FailureCategory.Rollback)).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
@@ -385,7 +385,7 @@ namespace GeneralUpdate.Core.Strategy
         /// Initializes the strategy instance. Receives global configuration information and stores it for subsequent use.
         /// </summary>
         /// <param name="parameter">Global configuration information containing parameters such as update package path, temporary directory, report URL, and version list.</param>
-        public virtual void Create(UpdateContext parameter) => _configinfo = parameter;
+        public virtual void Create(UpdateContext parameter) => _configInfo = parameter;
 
         /// <summary>
         /// Creates the pipeline context, populating common parameters and platform-specific parameters.
@@ -406,7 +406,7 @@ namespace GeneralUpdate.Core.Strategy
         ///   <item><term><c>SourcePath</c></term><description>Target installation path, determined by <see cref="ResolveTargetPath"/>
         ///   based on the version's application type and configuration.</description></item>
         ///   <item><term><c>PatchPath</c></term><description>Temporary storage path for patch files, used by the <c>Patch</c> middleware.</description></item>
-        ///   <item><term><c>PatchEnabled</c></term><description>Whether incremental patching is enabled, controlled by <c>_configinfo.PatchEnabled</c>.</description></item>
+        ///   <item><term><c>PatchEnabled</c></term><description>Whether incremental patching is enabled, controlled by <c>_configInfo.PatchEnabled</c>.</description></item>
         ///   <item><term><c>DiffPipeline</c></term><description>Differential patch pipeline instance, used for parallel patch application and progress reporting.</description></item>
         /// </list>
         /// </para>
@@ -420,16 +420,16 @@ namespace GeneralUpdate.Core.Strategy
             // The server-sent per-package format wins; the globally configured format
             // (bootstrap Option.Format / IPC CompressFormat) is the fallback for older
             // servers that do not populate VersionEntry.Format.
-            var format = FormatExtensions.FromExtension(version.Format, _configinfo.Format);
+            var format = FormatExtensions.FromExtension(version.Format, _configInfo.Format);
             // Common parameters. The package file name goes through the same resolver the
             // downloader used, so verification and extraction address the file that was saved.
-            context.Add("ZipFilePath", Path.Combine(_configinfo.TempPath,
+            context.Add("ZipFilePath", Path.Combine(_configInfo.TempPath,
                 FormatExtensions.NormalizeArchiveFileName(version.Name, format)));
             // Hash middleware
             context.Add("Hash", version.Hash);
             // Zip middleware
             context.Add("Format", format);
-            context.Add("Encoding", _configinfo.Encoding);
+            context.Add("Encoding", _configInfo.Encoding);
             // Encrypted-package password: decrypted from the server-issued ciphertext, unless the
             // source delivered it in plaintext (OSS version files). Null when the package is
             // unencrypted or the format has no encryption support.
@@ -439,7 +439,7 @@ namespace GeneralUpdate.Core.Strategy
             var sourcePath = ResolveTargetPath(version);
             context.Add("SourcePath", sourcePath);
             context.Add("PatchPath", patchPath);
-            context.Add("PatchEnabled", _configinfo.PatchEnabled);
+            context.Add("PatchEnabled", _configInfo.PatchEnabled);
             // PackageType: 0=Unspecified, 1=Chain (differential), 2=Full (self-contained).
             // Used by CompressMiddleware and platform strategies to decide decompression target
             // and whether PatchMiddleware is needed.
@@ -476,7 +476,7 @@ namespace GeneralUpdate.Core.Strategy
 #if NET8_0_OR_GREATER
             try
             {
-                return Security.PackagePasswordCipher.Decrypt(password, _configinfo.AppSecretKey);
+                return Security.PackagePasswordCipher.Decrypt(password, _configInfo.AppSecretKey);
             }
             catch (Exception ex)
             {
@@ -571,15 +571,15 @@ namespace GeneralUpdate.Core.Strategy
         /// <returns>The full path if found; otherwise, an empty string.</returns>
         protected string ResolveAppPath(string name, bool preferUpdatePath = false)
         {
-            if (preferUpdatePath && !string.IsNullOrWhiteSpace(_configinfo.UpdatePath))
+            if (preferUpdatePath && !string.IsNullOrWhiteSpace(_configInfo.UpdatePath))
             {
-                var upgradeDir = ResolveUpdateDir();
+                var upgradeDir = ResolveUpdateDir(_configInfo);
                 var path = CheckPath(upgradeDir, name);
                 if (!string.IsNullOrEmpty(path))
                     return path;
             }
 
-            return CheckPath(_configinfo.InstallPath, name);
+            return CheckPath(_configInfo.InstallPath, name);
         }
 
         /// <summary>
@@ -648,21 +648,21 @@ namespace GeneralUpdate.Core.Strategy
         /// <returns>The full path of the target installation directory.</returns>
         protected string ResolveTargetPath(VersionEntry version)
         {
-            if (version.AppType == 2 && !string.IsNullOrWhiteSpace(_configinfo.UpdatePath))
-                return ResolveUpdateDir();
+            if (version.AppType == 2 && !string.IsNullOrWhiteSpace(_configInfo.UpdatePath))
+                return ResolveUpdateDir(_configInfo);
 
-            return _configinfo.InstallPath;
+            return _configInfo.InstallPath;
         }
 
         /// <summary>
         /// Resolves <see cref="UpdateContext.UpdatePath"/> to an absolute path.
         /// Relative paths are combined with <see cref="UpdateContext.InstallPath"/>.
         /// </summary>
-        private string ResolveUpdateDir()
+        internal static string ResolveUpdateDir(UpdateContext configInfo)
         {
-            return Path.IsPathRooted(_configinfo.UpdatePath)
-                ? _configinfo.UpdatePath
-                : Path.Combine(_configinfo.InstallPath, _configinfo.UpdatePath);
+            return Path.IsPathRooted(configInfo.UpdatePath)
+                ? configInfo.UpdatePath
+                : Path.Combine(configInfo.InstallPath, configInfo.UpdatePath);
         }
 
         // ═══ Safe hooks/reporter wrappers (shared by all strategy subclasses) ═══
@@ -680,19 +680,19 @@ namespace GeneralUpdate.Core.Strategy
         {
             try
             {
-                var backupDir = _configinfo.BackupDirectory;
+                var backupDir = _configInfo.BackupDirectory;
                 // If the specific backup for this update doesn't exist,
                 // fall back to the most recent backup by timestamp.
                 if (string.IsNullOrWhiteSpace(backupDir) || !Directory.Exists(backupDir))
                 {
                     GeneralTracer.Info($"AbstractStrategy.TryRollback: specific backup not found ({backupDir}), searching for latest.");
-                    backupDir = StorageManager.GetLatestBackup(_configinfo.InstallPath);
+                    backupDir = StorageManager.GetLatestBackup(_configInfo.InstallPath);
                 }
 
                 if (!string.IsNullOrWhiteSpace(backupDir) && Directory.Exists(backupDir))
                 {
-                    GeneralTracer.Warn($"AbstractStrategy.TryRollback: restoring from backup {backupDir} -> {_configinfo.InstallPath}");
-                    StorageManager.Restore(backupDir, _configinfo.InstallPath);
+                    GeneralTracer.Warn($"AbstractStrategy.TryRollback: restoring from backup {backupDir} -> {_configInfo.InstallPath}");
+                    StorageManager.Restore(backupDir, _configInfo.InstallPath);
                     GeneralTracer.Info("AbstractStrategy.TryRollback: restore completed.");
                 }
                 else
@@ -725,7 +725,7 @@ namespace GeneralUpdate.Core.Strategy
         /// </summary>
         private void DeleteVersionZip(VersionEntry version)
         {
-            if (string.IsNullOrWhiteSpace(_configinfo.TempPath)) return;
+            if (string.IsNullOrWhiteSpace(_configInfo.TempPath)) return;
 
             // Guard: version.Name must not be null or empty, otherwise the path
             // would resolve to TempPath/.zip which could delete an unrelated file.
@@ -735,8 +735,8 @@ namespace GeneralUpdate.Core.Strategy
                 return;
             }
 
-            var zipPath = Path.Combine(_configinfo.TempPath, FormatExtensions.NormalizeArchiveFileName(
-                version.Name, FormatExtensions.FromExtension(version.Format, _configinfo.Format)));
+            var zipPath = Path.Combine(_configInfo.TempPath, FormatExtensions.NormalizeArchiveFileName(
+                version.Name, FormatExtensions.FromExtension(version.Format, _configInfo.Format)));
             try
             {
                 if (File.Exists(zipPath))
@@ -762,7 +762,7 @@ namespace GeneralUpdate.Core.Strategy
         {
             try
             {
-                var tempPath = _configinfo.TempPath;
+                var tempPath = _configInfo.TempPath;
                 if (string.IsNullOrWhiteSpace(tempPath) || !Directory.Exists(tempPath)) return;
 
                 if (!Directory.EnumerateFileSystemEntries(tempPath).Any())

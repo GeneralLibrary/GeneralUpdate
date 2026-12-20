@@ -5,7 +5,8 @@ namespace GeneralUpdate.Core.Compress;
 /// <summary>
 /// A single archive-format compression strategy. All built-in formats are served by
 /// <see cref="GeneralZipCompressionStrategy"/> (GeneralZip-backed); custom formats can
-/// be plugged in by implementing this interface and overriding the provider factory.
+/// be plugged in by implementing this interface and assigning
+/// <see cref="CompressProvider.CustomStrategyFactory" />.
 /// </summary>
 public interface ICompressionStrategy
 {

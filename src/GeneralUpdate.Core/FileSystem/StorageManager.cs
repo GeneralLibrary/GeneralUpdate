@@ -439,7 +439,7 @@ namespace GeneralUpdate.Core.FileSystem
                     }
 
                     if (!shouldSkip)
-                        files.AddRange(GetAllfiles(dic.FullName));
+                        files.AddRange(GetAllFilesRecursive(dic.FullName));
                 }
 
                 return files;
@@ -460,7 +460,7 @@ namespace GeneralUpdate.Core.FileSystem
         /// Unlike <see cref="GetAllFiles"/>, this method does not include directory-skipping logic.
         /// If an exception occurs during traversal (e.g., due to permissions), an empty collection is returned instead of throwing an exception.
         /// </remarks>
-        private static List<FileInfo> GetAllfiles(string path)
+        private static List<FileInfo> GetAllFilesRecursive(string path)
         {
             try
             {
@@ -469,14 +469,14 @@ namespace GeneralUpdate.Core.FileSystem
                 var tmpDir = new DirectoryInfo(path).GetDirectories();
                 foreach (var dic in tmpDir)
                 {
-                    files.AddRange(GetAllfiles(dic.FullName));
+                    files.AddRange(GetAllFilesRecursive(dic.FullName));
                 }
 
                 return files;
             }
             catch (Exception ex)
             {
-                GeneralTracer.Warn($"StorageManager.GetAllfiles failed for path '{path}': {ex.Message}");
+                GeneralTracer.Warn($"StorageManager.GetAllFilesRecursive failed for path '{path}': {ex.Message}");
                 return new List<FileInfo>();
             }
         }
@@ -844,7 +844,16 @@ namespace GeneralUpdate.Core.FileSystem
         /// <remarks>
         /// This method uses <see cref="Interlocked.Increment"/> to guarantee ID uniqueness in multi-threaded environments.
         /// </remarks>
-        private long GetId() => Interlocked.Increment(ref _fileCount);
+        /// <summary>
+    /// Platform-aware full-path equality: case-insensitive where the filesystem is
+    /// case-insensitive (Windows), ordinal elsewhere. Shared by the journal, snapshot
+    /// manifest and compression self-containment checks.
+    /// </summary>
+    internal static bool PathsEqual(string left, string right) =>
+        string.Equals(Path.GetFullPath(left), Path.GetFullPath(right),
+            Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    private long GetId() => Interlocked.Increment(ref _fileCount);
 
         /// <summary>
         /// Resets the file tree node ID counter to 0 using a thread-safe interlocked exchange operation.

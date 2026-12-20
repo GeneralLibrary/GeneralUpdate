@@ -173,12 +173,11 @@ public class FileTreeTests
     }
 
     [Fact]
-    public void Compare_MatchingTrees_LeavesAddedAsDiff()
+    public void Compare_MatchingTrees_YieldsNoDiff()
     {
-        // Note: the existing Compare() implementation has a quirk where leaf nodes
-        // with no children fall through to the else-if (node0 != null) branch and
-        // are added to the diff list, even when their content matches. This test
-        // documents that behaviour rather than asserting "no diff".
+        // The pre-11.0.1 implementation paired nodes by BST insertion position and its
+        // leaf fall-through reported identical leaves as diffs; pairing by identity
+        // (relative path / name) fixed that quirk, so matching trees produce no diff.
         var treeA = new FileTree();
         var treeB = new FileTree();
         treeA.Add(new FileNode(10) { Name = "f.txt", Hash = "x" });
@@ -190,8 +189,6 @@ public class FileTreeTests
 
         var nodes = new List<FileNode>();
         treeA.Compare(treeA.GetRoot(), treeB.GetRoot(), ref nodes);
-        // Leaf nodes (5 and 15) are reported because the final else-if adds any
-        // non-null node0 when neither side has children.
-        Assert.NotEmpty(nodes);
+        Assert.Empty(nodes);
     }
 }

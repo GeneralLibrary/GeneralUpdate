@@ -111,10 +111,10 @@ public class MacStrategy : AbstractStrategy
     /// </summary>
     /// <param name="configInfo">Global configuration information containing settings such as install path, application name, and version number.</param>
     /// <remarks>
-    /// The MacStrategy's <c>Create</c> implementation directly stores the configuration information in the internal field <c>_configinfo</c>,
+    /// The MacStrategy's <c>Create</c> implementation directly stores the configuration information in the internal field <c>_configInfo</c>,
     /// without calling the base class implementation. This provides a more lightweight initialization approach.
     /// </remarks>
-    public override void Create(UpdateContext configInfo) => _configinfo = configInfo;
+    public override void Create(UpdateContext configInfo) => _configInfo = configInfo;
 
     /// <summary>
     /// Builds the macOS platform update middleware pipeline.
@@ -129,14 +129,14 @@ public class MacStrategy : AbstractStrategy
     /// <list type="number">
     ///   <item><c>HashMiddleware</c> — Computes and verifies file hashes to ensure data integrity.</item>
     ///   <item><c>CompressMiddleware</c> — Decompresses the downloaded update package.</item>
-    ///   <item><c>PatchMiddleware</c> — (Optional) Applies binary patches. Only enabled when <c>_configinfo.PatchEnabled</c> is true.</item>
+    ///   <item><c>PatchMiddleware</c> — (Optional) Applies binary patches. Only enabled when <c>_configInfo.PatchEnabled</c> is true.</item>
     /// </list>
     /// </remarks>
     protected override PipelineBuilder BuildPipeline(PipelineContext context)
     {
         var packageType = context.Get<int?>("PackageType");
-        var needsPatch = _configinfo.PatchEnabled == true && packageType != (int)PackageType.Full;
-        GeneralTracer.Info($"MacStrategy.BuildPipeline: assembling middleware pipeline. PatchEnabled={_configinfo.PatchEnabled}, PackageType={packageType}, NeedsPatch={needsPatch}");
+        var needsPatch = _configInfo.PatchEnabled == true && packageType != (int)PackageType.Full;
+        GeneralTracer.Info($"MacStrategy.BuildPipeline: assembling middleware pipeline. PatchEnabled={_configInfo.PatchEnabled}, PackageType={packageType}, NeedsPatch={needsPatch}");
         var builder = new PipelineBuilder(context)
             .UseMiddleware<HashMiddleware>()
             .UseMiddleware<CompressMiddleware>()

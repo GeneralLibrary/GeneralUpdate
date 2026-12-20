@@ -131,6 +131,11 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
             {
                 // Launched to roll back an update whose new version never confirmed healthy.
                 _osStrategy!.Create(_configInfo);
+                // A recovery relaunch hands the fenced restore to this updater: wait for the
+                // recorded launcher process to exit first, or the restore trips over its
+                // file locks (loaded executables cannot be overwritten on Windows).
+                if (record is { LauncherPid: > 0 })
+                    await WaitForProcessExitAsync(record.LauncherPid).ConfigureAwait(false);
                 await RollBackAsync(journal, record).ConfigureAwait(false);
                 return;
             }
@@ -529,25 +534,17 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
     /// </summary>
     private void CaptureDiagnosticFailure(string phase, Download.Reporting.FailureCategory? category, Exception? exception)
     {
-        try
+        Diagnostics.DiagnosticCapture.Capture(DiagnosticUploader, "UpdateStrategy", new Diagnostics.DiagnosticFailureContext
         {
-            if (DiagnosticUploader == null) return;
-            DiagnosticUploader.Capture(new Diagnostics.DiagnosticFailureContext
-            {
-                Phase = phase,
-                Category = (int?)category,
-                RecordId = _configInfo?.UpdateVersions?.FirstOrDefault()?.RecordId,
-                RecordType = _configInfo?.ReportType,
-                ClientVersion = _configInfo?.ClientVersion ?? string.Empty,
-                TargetVersion = _configInfo?.LastVersion ?? string.Empty,
-                ExceptionType = exception?.GetType().Name,
-                Message = exception?.Message,
-            });
-        }
-        catch (Exception captureEx)
-        {
-            GeneralTracer.Warn($"UpdateStrategy: diagnostic capture failed: {captureEx.Message}");
-        }
+            Phase = phase,
+            Category = (int?)category,
+            RecordId = _configInfo?.UpdateVersions?.FirstOrDefault()?.RecordId,
+            RecordType = _configInfo?.ReportType,
+            ClientVersion = _configInfo?.ClientVersion ?? string.Empty,
+            TargetVersion = _configInfo?.LastVersion ?? string.Empty,
+            ExceptionType = exception?.GetType().Name,
+            Message = exception?.Message,
+        });
     }
 
     private DiffPipeline? _pendingDiffPipeline;
@@ -579,39 +576,19 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
         => OsStrategyResolver.Resolve(_customOsStrategy);
 
     private Hooks.HookContext BuildUpdateContext()
-    {
-        return new Hooks.HookContext(
-            _configInfo?.UpdateAppName ?? "unknown",
-            _configInfo?.InstallPath ?? AppDomain.CurrentDomain.BaseDirectory,
-            _configInfo?.ClientVersion ?? "0.0.0",
-            _configInfo?.LastVersion,
-            AppType.Upgrade
-        );
-    }
+        => GeneralUpdate.Core.Hooks.HookContext.Create(_configInfo, AppType.Upgrade);
 
-    private async Task<bool> SafeOnBeforeUpdateAsync(Hooks.HookContext ctx)
-    {
-        try { return await Hooks.OnBeforeUpdateAsync(ctx).ConfigureAwait(false); }
-        catch (Exception ex) { GeneralTracer.Warn($"OnBeforeUpdateAsync hook failed: {ex.Message}"); return false; }
-    }
+    private Task<bool> SafeOnBeforeUpdateAsync(Hooks.HookContext ctx)
+        => SafeHook.RunBoolAsync(this, "UpdateStrategy", "OnBeforeUpdateAsync", () => Hooks.OnBeforeUpdateAsync(ctx));
 
-    private async Task SafeOnAfterUpdateAsync(Hooks.HookContext ctx)
-    {
-        try { await Hooks.OnAfterUpdateAsync(ctx).ConfigureAwait(false); }
-        catch (Exception ex) { GeneralTracer.Warn($"OnAfterUpdateAsync hook failed: {ex.Message}"); }
-    }
+    private Task SafeOnAfterUpdateAsync(Hooks.HookContext ctx)
+        => SafeHook.RunAsync(this, "UpdateStrategy", "OnAfterUpdateAsync", () => Hooks.OnAfterUpdateAsync(ctx));
 
-    private async Task SafeOnBeforeStartAppAsync(Hooks.HookContext ctx)
-    {
-        try { await Hooks.OnBeforeStartAppAsync(ctx).ConfigureAwait(false); }
-        catch (Exception ex) { GeneralTracer.Warn($"OnBeforeStartAppAsync hook failed: {ex.Message}"); }
-    }
+    private Task SafeOnBeforeStartAppAsync(Hooks.HookContext ctx)
+        => SafeHook.RunAsync(this, "UpdateStrategy", "OnBeforeStartAppAsync", () => Hooks.OnBeforeStartAppAsync(ctx));
 
-    private async Task SafeOnUpdateErrorAsync(Hooks.HookContext ctx, Exception error)
-    {
-        try { await Hooks.OnUpdateErrorAsync(ctx, error).ConfigureAwait(false); }
-        catch (Exception ex) { GeneralTracer.Warn($"OnUpdateErrorAsync hook failed: {ex.Message}"); }
-    }
+    private Task SafeOnUpdateErrorAsync(Hooks.HookContext ctx, Exception error)
+        => SafeHook.RunAsync(this, "UpdateStrategy", "OnUpdateErrorAsync", () => Hooks.OnUpdateErrorAsync(ctx, error));
 
     private async Task SafeReportUpdateAppliedAsync(Hooks.HookContext ctx)
     {

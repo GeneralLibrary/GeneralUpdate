@@ -15,7 +15,10 @@ public sealed class DurableUpdateAttemptStore
 {
     private const int LegacyFormatVersion = 1;
     private const int SnapshotIdentityFormatVersion = 2;
-    private const int FormatVersion = 3;
+    private const int PhaseFormatVersion = 3;
+    // v4: OwnerStartTimeTicks — pid reuse makes a bare LauncherPid unreliable, so the
+    // recorded owner also carries its process start time (UTC ticks, 0 = unknown/legacy).
+    private const int FormatVersion = 4;
     private readonly string _installPath;
     private readonly string _directory;
 
@@ -238,18 +241,23 @@ public sealed class DurableUpdateAttemptStore
         state.PackageDirectory = packageDirectory;
         state.IsForcibly = isForcibly;
         state.LauncherPid = ownerPid;
+        state.OwnerStartTimeTicks = GetProcessStartUtcTicks(ownerPid);
         WriteState(StatePath(attemptId), state);
     }
 
     /// <summary>
-    /// Atomically begins a downloading attempt for this installation: when another
-    /// application instance already owns an active attempt it is returned unchanged
-    /// (the caller must yield this cycle); otherwise a fresh attempt is created with
-    /// this process as its owner. This is the single-flight entry point for concurrent
-    /// update checks.
+    /// Atomically begins a downloading attempt for this installation — the single-flight
+    /// entry point for concurrent update checks. When an active attempt already exists:
+    /// a <see cref="UpdateAttemptPhase.Downloading"/> attempt owned by a live process is
+    /// returned unchanged; a Downloading attempt whose owner process is gone is taken over
+    /// in place (this process becomes the recorded owner, the attempt identity and its
+    /// partial package directory are preserved); any other phase is returned unchanged.
     /// </summary>
-    /// <returns>The active attempt record. <see cref="UpdateAttemptPhase.Downloading"/> means
-    /// this call created it; any other phase means an existing attempt was returned.</returns>
+    /// <returns>The active attempt record. The caller may proceed with the attempt only when
+    /// <see cref="DurableUpdateAttemptRecord.Phase"/> is <see cref="UpdateAttemptPhase.Downloading"/>
+    /// <em>and</em> <see cref="DurableUpdateAttemptRecord.LauncherPid"/> equals the current
+    /// process id — meaning this call created the attempt or took it over. Any other result
+    /// means a live owner exists and the caller must yield this update cycle.</returns>
     public DurableUpdateAttemptRecord TryBeginDownloadingAttempt(
         string stateRoot, string targetVersion, bool isForcibly)
     {
@@ -257,15 +265,120 @@ public sealed class DurableUpdateAttemptStore
             throw new ArgumentException("A state root is required.", nameof(stateRoot));
         return WithLock(() =>
         {
+            var currentPid = System.Diagnostics.Process.GetCurrentProcess().Id;
             var existing = FindActiveAttemptUnlocked();
-            if (existing != null) return existing;
+            if (existing != null)
+            {
+                if (existing.Phase == UpdateAttemptPhase.Downloading &&
+                    existing.LauncherPid != currentPid)
+                {
+                    // A live owner keeps the attempt; a dead one (or a recycled pid whose
+                    // start time no longer matches the journal) is taken over in place so
+                    // the attempt identity and partial package directory are reused.
+                    var state = ReadState(existing.AttemptId);
+                    if (state.Phase == UpdateAttemptPhase.Downloading &&
+                        !IsOwnerAlive(state.LauncherPid, state.OwnerStartTimeTicks))
+                    {
+                        state.LauncherPid = currentPid;
+                        state.OwnerStartTimeTicks = GetProcessStartUtcTicks(currentPid);
+                        WriteState(StatePath(existing.AttemptId), state);
+                        return ToRecord(state);
+                    }
+                }
+                return existing;
+            }
 
             var attemptId = Guid.NewGuid();
             BeginUnlocked(attemptId);
             var packageDirectory = FileSystem.UpdateStateDirectory.PackagesDirectory(stateRoot, attemptId);
-            MarkDownloadingUnlocked(attemptId, targetVersion, packageDirectory, isForcibly,
-                System.Diagnostics.Process.GetCurrentProcess().Id);
+            MarkDownloadingUnlocked(attemptId, targetVersion, packageDirectory, isForcibly, currentPid);
             return ToRecord(ReadState(attemptId));
+        });
+    }
+
+    /// <summary>
+    /// Probes whether <paramref name="pid"/> refers to a live process. Unknown or invalid
+    /// ids (including 0) count as dead so an attempt without a recorded owner can be taken
+    /// over; ambiguous probe failures count as alive (conservative: never steal a live
+    /// owner's attempt).
+    /// </summary>
+    internal static bool IsProcessAlive(int pid) => IsOwnerAlive(pid, ownerStartTimeUtcTicks: 0);
+
+    /// <summary>
+    /// Probes whether an attempt owner is still around. When the journal carries the
+    /// owner's process start time, a recycled pid no longer counts as alive: the start
+    /// times must match within a small tolerance. Unknown pids (0) and legacy records
+    /// without a timestamp fall back to the pid-only probe; ambiguous probe failures are
+    /// conservative (alive) so a live owner's attempt is never stolen.
+    /// </summary>
+    internal static bool IsOwnerAlive(int pid, long ownerStartTimeUtcTicks)
+    {
+        if (pid <= 0) return false;
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            if (process == null || process.HasExited) return false;
+            if (ownerStartTimeUtcTicks > 0)
+            {
+                try
+                {
+                    var startedUtc = process.StartTime.ToUniversalTime();
+                    var delta = Math.Abs((startedUtc - new DateTime(ownerStartTimeUtcTicks, DateTimeKind.Utc)).TotalSeconds);
+                    if (delta > 2) return false; // pid was recycled to a different process
+                }
+                catch (InvalidOperationException)
+                {
+                    return true; // exited between HasExited and StartTime — treat as alive
+                }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                    return true; // access denied — conservative: never steal
+                }
+            }
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false; // already exited
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"DurableUpdateAttemptStore: could not probe process {pid}, assuming alive: {ex.Message}");
+            return true;
+        }
+    }
+
+    /// <summary>UTC ticks of a process's start time, best effort (0 when it cannot be read).</summary>
+    private static long GetProcessStartUtcTicks(int pid)
+    {
+        if (pid <= 0) return 0;
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return process?.StartTime.ToUniversalTime().Ticks ?? 0;
+        }
+        catch
+        {
+            return 0; // exited before the start time could be read
+        }
+    }
+
+    /// <summary>
+    /// Updates the recorded launcher process of a verifying attempt, so a recovery-relaunched
+    /// updater waits for the <em>current</em> application process to exit before restoring
+    /// files (the pid recorded at install time is stale in that scenario).
+    /// </summary>
+    public void MarkLauncherPid(Guid attemptId, int launcherPid)
+    {
+        ValidateId(attemptId);
+        if (launcherPid <= 0) throw new ArgumentOutOfRangeException(nameof(launcherPid));
+        WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            RequirePhase(state, UpdateAttemptPhase.Verifying);
+            state.LauncherPid = launcherPid;
+            state.OwnerStartTimeTicks = GetProcessStartUtcTicks(launcherPid);
+            WriteState(StatePath(attemptId), state);
         });
     }
 
@@ -303,6 +416,7 @@ public sealed class DurableUpdateAttemptStore
             RequirePhase(state, UpdateAttemptPhase.Ready);
             state.Phase = UpdateAttemptPhase.Installing;
             state.LauncherPid = launcherPid;
+            state.OwnerStartTimeTicks = GetProcessStartUtcTicks(launcherPid);
             WriteState(StatePath(attemptId), state);
             return true;
         });
@@ -457,17 +571,7 @@ public sealed class DurableUpdateAttemptStore
     }
 
     private static void TryDeleteDirectory(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path)) return;
-        try
-        {
-            GeneralUpdate.Core.FileSystem.StorageManager.DeleteDirectory(path);
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"DurableUpdateAttemptStore: failed to delete directory '{path}': {ex.Message}");
-        }
-    }
+        => FileSystem.FileCleanup.TryDeleteDirectory(path, "DurableUpdateAttemptStore");
 
     /// <summary>
     /// Finds the attempt currently driving an update (<see cref="UpdateAttemptPhase.Downloading"/>
@@ -691,7 +795,8 @@ public sealed class DurableUpdateAttemptStore
             bool isForcibly = false;
             int reportRecordId = 0;
             int reportRecordType = 0;
-            if (journalVersion >= FormatVersion)
+            long ownerStartTimeTicks = 0;
+            if (journalVersion >= PhaseFormatVersion)
             {
                 phase = (UpdateAttemptPhase)reader.ReadInt32();
                 if (!Enum.IsDefined(typeof(UpdateAttemptPhase), phase))
@@ -711,6 +816,8 @@ public sealed class DurableUpdateAttemptStore
                 isForcibly = reader.ReadBoolean();
                 reportRecordId = reader.ReadInt32();
                 reportRecordType = reader.ReadInt32();
+                if (journalVersion >= FormatVersion)
+                    ownerStartTimeTicks = reader.ReadInt64();
             }
             if (stream.Position != stream.Length) throw new InvalidDataException("Unexpected trailing update attempt data.");
             if ((status == DurableUpdateAttemptStatus.Pending) != (snapshotPath == null))
@@ -733,7 +840,8 @@ public sealed class DurableUpdateAttemptStore
                 LauncherPid = launcherPid,
                 IsForcibly = isForcibly,
                 ReportRecordId = reportRecordId,
-                ReportRecordType = reportRecordType
+                ReportRecordType = reportRecordType,
+                OwnerStartTimeTicks = ownerStartTimeTicks
             };
         }
         catch (EndOfStreamException ex)
@@ -765,7 +873,7 @@ public sealed class DurableUpdateAttemptStore
                         writer.Write(state.SnapshotManifestHash != null);
                         if (state.SnapshotManifestHash != null) writer.Write(state.SnapshotManifestHash);
                     }
-                    if (state.JournalVersion >= FormatVersion)
+                    if (state.JournalVersion >= PhaseFormatVersion)
                     {
                         writer.Write((int)state.Phase);
                         writer.Write(state.TargetVersion != null);
@@ -780,6 +888,8 @@ public sealed class DurableUpdateAttemptStore
                         writer.Write(state.ReportRecordId);
                         writer.Write(state.ReportRecordType);
                     }
+                    if (state.JournalVersion >= FormatVersion)
+                        writer.Write(state.OwnerStartTimeTicks);
                     writer.Flush();
                 }
                 payload = memory.ToArray();
@@ -851,6 +961,9 @@ public sealed class DurableUpdateAttemptStore
         public bool IsForcibly { get; set; }
         public int ReportRecordId { get; set; }
         public int ReportRecordType { get; set; }
+
+        /// <summary>UTC ticks of the owner process's start time (0 = unknown/legacy record).</summary>
+        public long OwnerStartTimeTicks { get; set; }
     }
 }
 

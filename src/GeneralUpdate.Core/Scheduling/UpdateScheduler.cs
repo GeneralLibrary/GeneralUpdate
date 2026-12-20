@@ -213,21 +213,15 @@ internal sealed class UpdateScheduler
 
     private async Task<bool> RecoverVerifyingAsync(DurableUpdateAttemptRecord record)
     {
-        if (!MatchesTargetVersion(record.TargetVersion))
+        if (!MatchesTargetVersion(record.TargetVersion) || DateTime.UtcNow >= record.VerificationDeadline)
         {
-            // This process runs the pre-update version — but that alone does not prove the
-            // snapshot was fully restored (a rollback can be interrupted mid-copy). Resume
-            // the fenced restoration and finalize only after it succeeds.
-            await RollBackInProcessAsync(record).ConfigureAwait(false);
-            return true;
-        }
-
-        if (DateTime.UtcNow >= record.VerificationDeadline)
-        {
-            // The new version failed to confirm its health in time — restore the snapshot
-            // in this process (this process owns the recovery claim; the original updater
-            // contract was already consumed).
-            await RollBackInProcessAsync(record).ConfigureAwait(false);
+            // Either this process runs the pre-update version (a rollback was interrupted
+            // mid-copy) or the new version missed its health deadline — both require the
+            // snapshot to be restored. Hand the fenced restore to a freshly launched
+            // updater and exit this process: files this process still has loaded cannot
+            // be overwritten, so an in-process restore would fail on the running
+            // executable and leave a mixed old/new installation behind.
+            await RollBackViaUpdaterAsync(record).ConfigureAwait(false);
             return true;
         }
 
@@ -235,6 +229,34 @@ internal sealed class UpdateScheduler
         // A still-staged verification (automatic grace-period confirmation pending) ends
         // this scheduling cycle; a completed one resumes the normal flow.
         return confirmed;
+    }
+
+    /// <summary>
+    /// Rolls a verifying attempt back by relaunching the updater process (which owns the
+    /// fenced recovery and waits for this process to exit first) and then exiting this
+    /// one. Falls back to an in-process restore only when the updater cannot be launched —
+    /// that restore may fail on file locks and is preserved for the next startup.
+    /// </summary>
+    private async Task RollBackViaUpdaterAsync(DurableUpdateAttemptRecord record)
+    {
+        try
+        {
+            // Re-point the journal at this process so the updater waits for the process
+            // that is about to exit, not the (long gone) original installer.
+            _journal.MarkLauncherPid(record.AttemptId, Process.GetCurrentProcess().Id);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateScheduler: could not record the launcher pid for attempt {record.AttemptId:N}: {ex.Message}");
+        }
+
+        if (!LaunchUpdaterSync())
+        {
+            GeneralTracer.Warn($"UpdateScheduler: updater relaunch failed for attempt {record.AttemptId:N}; falling back to an in-process restore.");
+            await RollBackInProcessAsync(record).ConfigureAwait(false);
+            return;
+        }
+        RequestExit();
     }
 
     /// <summary>
@@ -418,7 +440,6 @@ internal sealed class UpdateScheduler
     private async Task ReportAttemptOutcomeAsync(DurableUpdateAttemptRecord record, Download.Reporting.UpdateStatus status)
     {
         if (record.ReportRecordId <= 0) return;
-        if (record.ReportRecordType == 2 && record.ReportRecordId <= 0) return;
         try
         {
             await _strategy.Reporter.ReportAsync(
@@ -431,31 +452,14 @@ internal sealed class UpdateScheduler
         }
     }
 
-    private static bool ProcessAlive(int pid)
-    {
-        try
-        {
-            using var process = System.Diagnostics.Process.GetProcessById(pid);
-            return process != null && !process.HasExited;
-        }
-        catch (ArgumentException)
-        {
-            return false; // already exited
-        }
-        catch (Exception ex)
-        {
-            // Access denied etc. — treat as alive (conservative: never delete a live owner's packages).
-            GeneralTracer.Warn($"UpdateScheduler: could not probe process {pid}, assuming alive: {ex.Message}");
-            return true;
-        }
-    }
+    private static bool ProcessAlive(int pid) => StartupHealth.DurableUpdateAttemptStore.IsProcessAlive(pid);
 
     // ══════════════════════════ Check cycles ══════════════════════════
 
     private async Task RunCheckCycleAsync()
     {
-        await ReplayReportsAsync().ConfigureAwait(false);
-        FlushDiagnostics();
+        // Report replay and diagnostic flush already ran at startup (RunAsync); the
+        // outboxes drain themselves in the background, so check cycles skip the catch-up.
         _cancellationToken.ThrowIfCancellationRequested();
         await _strategy.ExecuteAsync().ConfigureAwait(false);
     }
@@ -523,15 +527,17 @@ internal sealed class UpdateScheduler
         _journal.CleanupAttemptArtifacts(record);
     }
 
-    private void LaunchUpdaterSync()
+    private bool LaunchUpdaterSync()
     {
         try
         {
             _strategy.LaunchUpgradeProcessSync();
+            return true;
         }
         catch (Exception ex)
         {
             GeneralTracer.Error("UpdateScheduler: failed to launch the updater process.", ex);
+            return false;
         }
     }
 

@@ -21,7 +21,16 @@ public record HookContext(
     string CurrentVersion,
     string? TargetVersion,
     Configuration.AppType AppType
-);
+)
+{
+    /// <summary>Shared factory backing the strategies' <c>BuildUpdateContext</c> helpers.</summary>
+    internal static HookContext Create(Configuration.UpdateContext? configInfo, Configuration.AppType appType) => new(
+        configInfo?.UpdateAppName ?? "unknown",
+        configInfo?.InstallPath ?? AppDomain.CurrentDomain.BaseDirectory,
+        configInfo?.ClientVersion ?? "0.0.0",
+        configInfo?.LastVersion,
+        appType);
+}
 
 public record DownloadContext(
     string AssetName,

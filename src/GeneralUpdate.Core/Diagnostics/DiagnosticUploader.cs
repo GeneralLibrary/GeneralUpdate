@@ -115,7 +115,7 @@ public sealed class DiagnosticUploader : IDisposable
                 {
                     // A partial bundle without metadata cannot be uploaded; remove it so
                     // the directory does not accumulate orphans.
-                    TryDelete(zipPath);
+                    FileCleanup.TryDeleteFile(zipPath, "DiagnosticUploader");
                     continue;
                 }
 
@@ -130,29 +130,38 @@ public sealed class DiagnosticUploader : IDisposable
                 catch (Exception ex)
                 {
                     GeneralTracer.Warn($"DiagnosticUploader: unreadable bundle '{Path.GetFileName(zipPath)}' removed — {ex.Message}");
-                    TryDelete(zipPath);
-                    TryDelete(metaPath);
+                    FileCleanup.TryDeleteFile(zipPath, "DiagnosticUploader");
+                    FileCleanup.TryDeleteFile(metaPath, "DiagnosticUploader");
                     continue;
                 }
 
                 if (metadata == null || string.IsNullOrEmpty(metadata.Guid))
                 {
-                    TryDelete(zipPath);
-                    TryDelete(metaPath);
+                    FileCleanup.TryDeleteFile(zipPath, "DiagnosticUploader");
+                    FileCleanup.TryDeleteFile(metaPath, "DiagnosticUploader");
                     continue;
                 }
 
                 try
                 {
                     var result = await _client.UploadAsync(metadata, zipBytes, token).ConfigureAwait(false);
-                    TryDelete(zipPath);
-                    TryDelete(metaPath);
+                    FileCleanup.TryDeleteFile(zipPath, "DiagnosticUploader");
+                    FileCleanup.TryDeleteFile(metaPath, "DiagnosticUploader");
                     GeneralTracer.Info(
                         $"DiagnosticUploader: bundle {metadata.Guid} uploaded (duplicate={result.Duplicate}, parsed={result.Parsed}).");
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                     return;
+                }
+                catch (ArgumentException ex)
+                {
+                    // Deterministic rejection (e.g. the bundle exceeds the configured
+                    // request limit): retrying can never succeed, so drop the bundle
+                    // instead of deferring it forever.
+                    GeneralTracer.Warn($"DiagnosticUploader: bundle {metadata.Guid} rejected — removed ({ex.Message}).");
+                    FileCleanup.TryDeleteFile(zipPath, "DiagnosticUploader");
+                    FileCleanup.TryDeleteFile(metaPath, "DiagnosticUploader");
                 }
                 catch (Exception ex)
                 {
@@ -167,22 +176,6 @@ public sealed class DiagnosticUploader : IDisposable
         finally
         {
             Interlocked.Exchange(ref _flushing, 0);
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.SetAttributes(path, FileAttributes.Normal);
-                File.Delete(path);
-            }
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"DiagnosticUploader: failed to delete '{path}': {ex.Message}");
         }
     }
 

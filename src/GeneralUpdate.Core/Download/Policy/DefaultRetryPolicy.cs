@@ -127,38 +127,5 @@ public class DefaultRetryPolicy : IDownloadPolicy
     ///   <item>Other 4xx client errors.</item>
     /// </list>
     /// </remarks>
-    internal static bool IsRetryable(Exception ex)
-    {
-        // TaskCanceledException derives from OperationCanceledException,
-        // so check it first — timeouts should be retryable.
-        if (ex is TaskCanceledException or TimeoutException) return true;
-        if (ex is OperationCanceledException) return false;
-        if (ex is IOException or InvalidDataException) return true;
-        if (ex is HttpRequestException hre)
-        {
-#if NET5_0_OR_GREATER
-            var statusCode = hre.StatusCode;
-            if (statusCode.HasValue)
-            {
-                var code = (int)statusCode.Value;
-                // 408 Request Timeout, 429 Too Many Requests and every 5xx are transient.
-                return code == 408 || code == 429 || code >= 500;
-            }
-#endif
-            // No status code: the request never reached an HTTP response (connection reset,
-            // DNS failure, TLS handshake error). The SocketException/IOException is usually
-            // wrapped in the InnerException chain.
-            for (var inner = ex.InnerException; inner != null; inner = inner.InnerException)
-            {
-                if (inner is System.Net.Sockets.SocketException or IOException) return true;
-            }
-
-            var s = hre.Message ?? "";
-            return s.Contains("timeout", StringComparison.OrdinalIgnoreCase)
-                || s.Contains("timed out", StringComparison.OrdinalIgnoreCase)
-                || s.Contains("connection", StringComparison.OrdinalIgnoreCase)
-                || Regex.IsMatch(s, @"\b(408|429|500|502|503|504)\b(?![\d./])");
-        }
-        return false;
-    }
+    internal static bool IsRetryable(Exception ex) => Utilities.TransientError.IsRetryable(ex);
 }

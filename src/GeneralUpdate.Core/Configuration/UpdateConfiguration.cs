@@ -28,8 +28,8 @@ namespace GeneralUpdate.Core.Configuration
     /// <seealso cref="UpdateRequest" />
     /// <seealso cref="UpdateContext" />
     /// <seealso cref="ProcessContract" />
-public abstract class UpdateConfiguration
-{
+    public abstract class UpdateConfiguration
+    {
     /// <summary>
     ///     The executable file name of the updater application (e.g., "Update.exe").
         ///     When the client needs to launch the upgrade process, this name is used to locate and start the updater.
@@ -256,8 +256,9 @@ public abstract class UpdateConfiguration
         /// <summary>
         ///     Whether full diagnostic bundles (OS info, event log, failure context, trace
         ///     excerpt) are collected and uploaded on update failure. When disabled, only the
-        ///     basic update-status reports are sent. Computed from
-        ///     set on the configuration object (<c>DiagnosticUploadEnabled</c>).
+        ///     basic update-status reports are sent. This is the host-set switch (source of
+        ///     truth on the client side); on the updater side it is inferred from the
+        ///     presence of <see cref="DiagnosticUploadUrl" /> in the IPC contract.
         /// </summary>
         public bool DiagnosticUploadEnabled { get; set; }
 

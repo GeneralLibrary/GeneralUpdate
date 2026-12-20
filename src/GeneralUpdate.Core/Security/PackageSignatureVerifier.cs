@@ -85,9 +85,11 @@ public static class PackageSignatureVerifier
     }
 
     /// <summary>
-    /// Convenience helper for signing in tests/tools: signs a file's SHA-256 digest with an RSA private key.
+    /// Convenience helper for signing in tests/tools: signs a file's SHA-256 digest with an
+    /// RSA private key. Internal on purpose — a client library must not carry private-key
+    /// signing in its public surface (GeneralUpdate.Extension ships its own public copy).
     /// </summary>
-    public static string Sign(string filePath, RSA privateKey)
+    internal static string Sign(string filePath, RSA privateKey)
     {
         byte[] hash;
         using (var sha256 = SHA256.Create())

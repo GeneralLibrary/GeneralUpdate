@@ -35,6 +35,9 @@ namespace GeneralUpdate.Core.Event
     {
         private static volatile Lazy<EventManager> _lazy = new(() => new EventManager());
         private ConcurrentDictionary<Type, Delegate> _dicDelegates = new();
+        // Serializes read-modify-write delegate combining; Dispatch only reads, which is
+        // safe against concurrent indexer writes on a ConcurrentDictionary.
+        private readonly object _combineLock = new();
         private bool _disposed;
 
         private EventManager() { }
@@ -72,9 +75,13 @@ namespace GeneralUpdate.Core.Event
         {
             if (listener == null) throw new ArgumentNullException(nameof(listener));
             var type = typeof(Action<object, TEventArgs>);
-            _dicDelegates.AddOrUpdate(type,
-                _ => listener,
-                (_, existing) => Delegate.Combine(existing, listener));
+            // Lock instead of AddOrUpdate: the combine factory can run multiple times under
+            // contention, and a stale `existing` would silently drop a concurrent listener.
+            lock (_combineLock)
+            {
+                _dicDelegates.TryGetValue(type, out var existing);
+                _dicDelegates[type] = existing == null ? listener : Delegate.Combine(existing, listener);
+            }
         }
 
         /// <summary>
@@ -91,13 +98,16 @@ namespace GeneralUpdate.Core.Event
         {
             if (listener == null) throw new ArgumentNullException(nameof(listener));
             var type = typeof(Action<object, TEventArgs>);
-            if (_dicDelegates.TryGetValue(type, out var existing))
+            lock (_combineLock)
             {
-                var updated = Delegate.Remove(existing, listener);
-                if (updated == null)
-                    _dicDelegates.TryRemove(type, out _);
-                else
-                    _dicDelegates.TryUpdate(type, updated, existing);
+                if (_dicDelegates.TryGetValue(type, out var existing))
+                {
+                    var updated = Delegate.Remove(existing, listener);
+                    if (updated == null)
+                        _dicDelegates.TryRemove(type, out _);
+                    else
+                        _dicDelegates[type] = updated;
+                }
             }
         }
 

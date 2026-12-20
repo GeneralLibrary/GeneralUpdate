@@ -10,7 +10,7 @@
         <RepositoryUrl>https://github.com/GeneralLibrary/GeneralUpdate</RepositoryUrl>
         <PackageIcon>GeneralUpdate.png</PackageIcon>
         <PackageTags>upgrade,update,auto-update,client,bootstrap,pipeline,download,oss,hooks</PackageTags>
-        <PackageReleaseNotes>11.0.0: BREAKING — compression pipeline rebuilt on GeneralZip 1.0.0 (zip/7z/rar/tar/tar.gz/tar.bz2/gz/bz2/xz/zst/lz4/br/cpio/iso/cab); ICompressionStrategy now carries an optional password; per-version format from the server response drives download naming and extraction; encrypted-package password support (AES-256-GCM password delivered by the version API, decrypted on net8.0+); OSS and push flows honor the package format. Also adds net9.0/net11.0 targets.</PackageReleaseNotes>
+        <PackageReleaseNotes>11.0.0: BREAKING — silent mode, the Bowl helper process and the DurableUpdateAttemptId request contract were removed; the unified journal-based flow replaces them (Option.PollInterval, Option.StartupVerificationEnabled, StartupHealthHooks&lt;T&gt;(), ConfirmHealthy()). Option.BackupEnabled now defaults to true: every update stages a snapshot and can roll back on failed health verification. Package signature verification is opt-in via UpdateConfiguration.PackageSignaturePublicKey (checksum verification stays on). The write-ahead report outbox switched to a per-install file queue; OrderedUpdateReporter keeps the SQLite variant. Compression pipeline rebuilt on GeneralZip 1.0.0 (zip/7z/rar/tar/tar.gz/tar.bz2/gz/bz2/xz/zst/lz4/br/cpio/iso/cab); ICompressionStrategy now carries an optional password; per-version format from the server response drives download naming and extraction; encrypted-package password support (AES-256-GCM password delivered by the version API, decrypted on net8.0+); OSS and push flows honor the package format. Adds net9.0/net11.0 targets. Security: SignalR client pinned to patched builds (GHSA-334f-vvp4-7g6p) and System.Text.Json to 10.0.16 (GHSA-jhxf-6qff-p2jg / GHSA-mr7c-36pq-2g89).</PackageReleaseNotes>
         <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
         <PackageReadmeFile>README.md</PackageReadmeFile>
         <Version>11.0.0</Version>
@@ -22,23 +22,28 @@
 
     <!-- Compatibility packages for netstandard2.0 -->
     <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
-        <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.1" />
-        <PackageReference Include="System.Collections.Immutable" Version="10.0.1" />
-        <PackageReference Include="System.Text.Json" Version="10.0.1" />
-        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.1" />
+        <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.16" />
+        <PackageReference Include="System.Collections.Immutable" Version="10.0.16" />
+        <!-- 10.0.16: patched for GHSA-jhxf-6qff-p2jg / GHSA-mr7c-36pq-2g89 (both affect <= 10.0.15) -->
+        <PackageReference Include="System.Text.Json" Version="10.0.16" />
+        <!-- 10.0.16: patched for GHSA-334f-vvp4-7g6p (10.0.13+) and aligned with the STJ fix -->
+        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.16" />
     </ItemGroup>
 
     <!-- Packages only needed for net8.0 (built-in in net10.0) -->
     <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
-        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="8.0.0" />
+        <!-- Pinned at the GHSA-334f-vvp4-7g6p patched build (8.0.32+) -->
+        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="8.0.32" />
     </ItemGroup>
 
     <ItemGroup Condition="'$(TargetFramework)' == 'net9.0'">
-        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="9.0.0" />
+        <!-- Pinned at the GHSA-334f-vvp4-7g6p patched build (9.0.21+) -->
+        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="9.0.21" />
     </ItemGroup>
 
     <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
-        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.1" />
+        <!-- 10.0.16: patched for GHSA-334f-vvp4-7g6p, aligned with the netstandard2.0 pin -->
+        <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.16" />
     </ItemGroup>
 
     <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
@@ -50,7 +55,7 @@
         <PackageReference Include="GeneralZip" Version="1.0.0" />
     </ItemGroup>
 
-    <!-- Durable ordered-report outbox (SQLite) — all TFMs -->
+    <!-- Durable ordered-report queue for OrderedUpdateReporter (SQLite) — all TFMs -->
     <ItemGroup>
         <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.10" />
         <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />

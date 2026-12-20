@@ -26,16 +26,11 @@ public static class GracefulExit
     public static async Task ShutdownAsync(Process? process, int timeoutMs = 3000)
     {
         if (process == null || process.HasExited) return;
-        if (process.CloseMainWindow())
-        {
-            // CloseMainWindow sent a WM_CLOSE — give the process time to shut down.
-            await Task.Delay(timeoutMs).ConfigureAwait(false);
-        }
-        else
-        {
-            // Process has no main window (e.g. console app) — still give it time.
-            await Task.Delay(timeoutMs).ConfigureAwait(false);
-        }
+        // CloseMainWindow sent a WM_CLOSE when a main window exists; for windowless
+        // processes (console/headless) it is a no-op. Either way, give the process
+        // the same grace period before falling back to Kill.
+        process.CloseMainWindow();
+        await Task.Delay(timeoutMs).ConfigureAwait(false);
         if (!process.HasExited)
         {
             try

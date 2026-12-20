@@ -15,8 +15,8 @@ namespace GeneralUpdate.Core.Hubs;
 /// <param name="args">Parameters to be sent to the server upon connection (recommended as a JSON string).</param>
 public class UpgradeHubService : IUpgradeHubService
 {
-    private const string Onlineflag = "Online";
-    private const string ReceiveMessageflag = "ReceiveMessage";
+    private const string OnlineFlag = "Online";
+    private const string ReceiveMessageFlag = "ReceiveMessage";
     private HubConnection? _connection;
     private bool _disposed;
 
@@ -42,10 +42,10 @@ public class UpgradeHubService : IUpgradeHubService
     }
 
     public void AddListenerReceive(Action<string> receiveMessageCallback)
-        => _connection?.On(ReceiveMessageflag, receiveMessageCallback);
+        => _connection?.On(ReceiveMessageFlag, receiveMessageCallback);
 
     public void AddListenerOnline(Action<string> onlineMessageCallback)
-        => _connection?.On(Onlineflag, onlineMessageCallback);
+        => _connection?.On(OnlineFlag, onlineMessageCallback);
 
     public void AddListenerReconnected(Func<string?, Task>? reconnectedCallback)
     {
