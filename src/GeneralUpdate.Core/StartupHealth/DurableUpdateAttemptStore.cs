@@ -14,8 +14,8 @@ namespace GeneralUpdate.Core.StartupHealth;
 public sealed class DurableUpdateAttemptStore
 {
     private const int LegacyFormatVersion = 1;
-    private const int FormatVersion = 2;
-    public const string RequiredAttemptIdEnvironmentVariable = "GENERALUPDATE_REQUIRED_DURABLE_ATTEMPT_ID";
+    private const int SnapshotIdentityFormatVersion = 2;
+    private const int FormatVersion = 3;
     private readonly string _installPath;
     private readonly string _directory;
 
@@ -146,6 +146,8 @@ public sealed class DurableUpdateAttemptStore
             var state = ReadState(attemptId);
             if (state.Status != DurableUpdateAttemptStatus.SnapshotBound)
                 throw new InvalidOperationException("Recovery requires an active attempt with a bound snapshot.");
+            if (state.Phase != UpdateAttemptPhase.NotStarted && state.Phase != UpdateAttemptPhase.Verifying)
+                throw new InvalidOperationException($"Recovery is only available while the new version is awaiting health confirmation (current phase {state.Phase}).");
             if (state.SnapshotPath == null || !Directory.Exists(state.SnapshotPath))
                 throw new DirectoryNotFoundException($"The bound update snapshot is missing: {state.SnapshotPath}");
             if (string.IsNullOrEmpty(state.SnapshotManifestHash))
@@ -188,6 +190,271 @@ public sealed class DurableUpdateAttemptStore
             WriteState(StatePath(attemptId), state);
             return true;
         });
+    }
+
+    /// <summary>
+    /// Creates a Core-managed attempt with a fresh identity and returns it. The journal is the
+    /// durable record, so callers do not need to persist the identifier before calling this method.
+    /// </summary>
+    public Guid BeginAttempt()
+    {
+        var id = Guid.NewGuid();
+        Begin(id);
+        return id;
+    }
+
+    /// <summary>
+    /// Marks the attempt as downloading packages into <paramref name="packageDirectory"/>.
+    /// Only valid on a fresh attempt (<see cref="UpdateAttemptPhase.NotStarted"/>).
+    /// </summary>
+    public void MarkDownloading(Guid attemptId, string targetVersion, string packageDirectory, bool isForcibly)
+    {
+        ValidateId(attemptId);
+        if (string.IsNullOrWhiteSpace(targetVersion))
+            throw new ArgumentException("A target version is required.", nameof(targetVersion));
+        if (string.IsNullOrWhiteSpace(packageDirectory))
+            throw new ArgumentException("A package directory is required.", nameof(packageDirectory));
+        WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            RequirePhase(state, UpdateAttemptPhase.NotStarted);
+            RequireStatus(state, DurableUpdateAttemptStatus.Pending);
+            state.Phase = UpdateAttemptPhase.Downloading;
+            state.TargetVersion = targetVersion;
+            state.PackageDirectory = packageDirectory;
+            state.IsForcibly = isForcibly;
+            WriteState(StatePath(attemptId), state);
+        });
+    }
+
+    /// <summary>
+    /// Marks the attempt as ready to install. Requires the pre-update snapshot to be bound
+    /// (<see cref="BindSnapshot"/>) so rollback stays possible while packages wait.
+    /// </summary>
+    public void MarkReady(Guid attemptId)
+    {
+        ValidateId(attemptId);
+        WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            RequirePhase(state, UpdateAttemptPhase.Downloading);
+            RequireStatus(state, DurableUpdateAttemptStatus.SnapshotBound);
+            state.Phase = UpdateAttemptPhase.Ready;
+            WriteState(StatePath(attemptId), state);
+        });
+    }
+
+    /// <summary>
+    /// Attempts the exclusive Ready → Installing transition (single-flight install claim).
+    /// Returns <c>true</c> when this call performed the claim; <c>false</c> when another
+    /// process already claimed the install. <paramref name="launcherPid"/> records the
+    /// process the updater should wait for before replacing files (0 when unknown).
+    /// </summary>
+    public bool ClaimInstalling(Guid attemptId, int launcherPid)
+    {
+        ValidateId(attemptId);
+        return WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            RequireStatus(state, DurableUpdateAttemptStatus.SnapshotBound);
+            if (state.Phase == UpdateAttemptPhase.Installing) return false;
+            RequirePhase(state, UpdateAttemptPhase.Ready);
+            state.Phase = UpdateAttemptPhase.Installing;
+            state.LauncherPid = launcherPid;
+            WriteState(StatePath(attemptId), state);
+            return true;
+        });
+    }
+
+    /// <summary>
+    /// Marks the attempt as awaiting the new version's health confirmation, with the UTC
+    /// deadline after which the update is considered failed. <paramref name="postInstallPathsHash"/>
+    /// binds the identity of the post-install path inventory used for exact rollback.
+    /// </summary>
+    public void MarkVerifying(Guid attemptId, TimeSpan verificationWindow, string? postInstallPathsHash)
+    {
+        ValidateId(attemptId);
+        if (verificationWindow <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(verificationWindow));
+        WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            RequirePhase(state, UpdateAttemptPhase.Installing);
+            state.Phase = UpdateAttemptPhase.Verifying;
+            state.VerificationDeadlineTicks = DateTime.UtcNow.Add(verificationWindow).Ticks;
+            state.PostInstallPathsHash = postInstallPathsHash;
+            WriteState(StatePath(attemptId), state);
+        });
+    }
+
+    /// <summary>
+    /// Records a successful health confirmation for the new version. Returns <c>false</c> when
+    /// the attempt already reached a terminal outcome. Any cooperating process may confirm.
+    /// </summary>
+    public bool MarkCommitted(Guid attemptId)
+    {
+        ValidateId(attemptId);
+        return WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            if (state.Phase == UpdateAttemptPhase.Committed ||
+                state.Status == DurableUpdateAttemptStatus.HealthyConfirmed ||
+                state.Status == DurableUpdateAttemptStatus.RecoveryCompleted)
+                return false;
+            RequirePhase(state, UpdateAttemptPhase.Verifying);
+            state.Phase = UpdateAttemptPhase.Committed;
+            state.Status = DurableUpdateAttemptStatus.HealthyConfirmed;
+            WriteState(StatePath(attemptId), state);
+            return true;
+        });
+    }
+
+    /// <summary>
+    /// Records that the pre-update snapshot was restored. Requires the claim returned by
+    /// <see cref="ClaimRecovery"/> so only the recovery owner can close the attempt.
+    /// </summary>
+    public void MarkRolledBack(Guid attemptId, DurableUpdateAttemptClaim claim)
+    {
+        ValidateId(attemptId);
+        if (claim == null) throw new ArgumentNullException(nameof(claim));
+        if (claim.AttemptId != attemptId)
+            throw new ArgumentException("The claim belongs to another attempt.", nameof(claim));
+        WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            if (state.Phase == UpdateAttemptPhase.RolledBack ||
+                state.Status == DurableUpdateAttemptStatus.RecoveryCompleted)
+                return;
+            RequirePhase(state, UpdateAttemptPhase.Verifying);
+            if (state.Fence != claim.Fence || state.ClaimId != claim.ClaimId)
+                throw new InvalidOperationException("The recovery claim is stale or no longer owns this attempt.");
+            state.Phase = UpdateAttemptPhase.RolledBack;
+            state.Status = DurableUpdateAttemptStatus.RecoveryCompleted;
+            WriteState(StatePath(attemptId), state);
+        });
+    }
+
+    /// <summary>
+    /// Aborts an attempt without reaching the verifying phase (download, verification or
+    /// package-apply failure). The snapshot, if one was bound, is left in place — the caller
+    /// decides whether to clean it up or preserve it for manual recovery.
+    /// </summary>
+    public void MarkFailed(Guid attemptId)
+    {
+        ValidateId(attemptId);
+        WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            if (state.Phase == UpdateAttemptPhase.Failed) return;
+            if (state.Phase != UpdateAttemptPhase.Downloading &&
+                state.Phase != UpdateAttemptPhase.Ready &&
+                state.Phase != UpdateAttemptPhase.Installing)
+                throw new InvalidOperationException($"Attempt {attemptId} cannot be failed from phase {state.Phase}.");
+            state.Phase = UpdateAttemptPhase.Failed;
+            state.Status = state.SnapshotPath == null
+                ? DurableUpdateAttemptStatus.Pending
+                : DurableUpdateAttemptStatus.SnapshotBound;
+            WriteState(StatePath(attemptId), state);
+        });
+    }
+
+    /// <summary>
+    /// Closes a still-verifying attempt as rolled back without requiring a recovery claim.
+    /// Only safe when the calling process is demonstrably the pre-update version (the files
+    /// on disk have already been restored), e.g. during startup recovery after an interrupted
+    /// rollback. Returns <c>false</c> when the attempt already ended.
+    /// </summary>
+    public bool FinalizeRolledBack(Guid attemptId)
+    {
+        ValidateId(attemptId);
+        return WithLock(() =>
+        {
+            var state = ReadState(attemptId);
+            if (state.Phase == UpdateAttemptPhase.RolledBack ||
+                state.Status == DurableUpdateAttemptStatus.RecoveryCompleted)
+                return false;
+            RequirePhase(state, UpdateAttemptPhase.Verifying);
+            state.Phase = UpdateAttemptPhase.RolledBack;
+            state.Status = DurableUpdateAttemptStatus.RecoveryCompleted;
+            WriteState(StatePath(attemptId), state);
+            return true;
+        });
+    }
+
+    /// <summary>
+    /// Deletes the attempt's snapshot directory, package directory and manifest artifacts.
+    /// Call after the attempt reached a terminal phase and its artifacts are no longer needed.
+    /// Deletion failures are logged, never thrown.
+    /// </summary>
+    public void CleanupAttemptArtifacts(DurableUpdateAttemptRecord record)
+    {
+        if (record == null) throw new ArgumentNullException(nameof(record));
+        TryDeleteDirectory(record.SnapshotPath);
+        TryDeleteDirectory(record.PackageDirectory);
+        try
+        {
+            var manifestPath = DurableUpdateSnapshotManifest.ManifestPath(_installPath, record.AttemptId);
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+            var postInstallPath = PostInstallPathsManifest.PathFor(_installPath, record.AttemptId);
+            if (File.Exists(postInstallPath)) File.Delete(postInstallPath);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"DurableUpdateAttemptStore: failed to delete attempt artifacts for {record.AttemptId}: {ex.Message}");
+        }
+    }
+
+    private static void TryDeleteDirectory(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path)) return;
+        try
+        {
+            GeneralUpdate.Core.FileSystem.StorageManager.DeleteDirectory(path);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"DurableUpdateAttemptStore: failed to delete directory '{path}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Finds the attempt currently driving an update (<see cref="UpdateAttemptPhase.Downloading"/>
+    /// through <see cref="UpdateAttemptPhase.Verifying"/>), if any. Corrupt journal files are
+    /// skipped with a warning so a single damaged record cannot block startup recovery.
+    /// </summary>
+    public DurableUpdateAttemptRecord? FindActiveAttempt()
+    {
+        if (!Directory.Exists(_directory)) return null;
+        DurableUpdateAttemptRecord? active = null;
+        var newest = DateTime.MinValue;
+        foreach (var path in Directory.GetFiles(_directory, "*.state", SearchOption.TopDirectoryOnly))
+        {
+            var name = Path.GetFileNameWithoutExtension(path);
+            if (!Guid.TryParseExact(name, "N", out var id))
+            {
+                GeneralTracer.Warn($"DurableUpdateAttemptStore: ignoring invalid journal filename '{Path.GetFileName(path)}'.");
+                continue;
+            }
+            AttemptState state;
+            try
+            {
+                state = ReadStateFile(path, id);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or FileNotFoundException or IOException)
+            {
+                GeneralTracer.Warn($"DurableUpdateAttemptStore: skipping unreadable journal '{Path.GetFileName(path)}': {ex.Message}");
+                continue;
+            }
+            if (state.Phase < UpdateAttemptPhase.Downloading || state.Phase > UpdateAttemptPhase.Verifying)
+                continue;
+            var modified = File.GetLastWriteTimeUtc(path);
+            if (active == null || modified >= newest)
+            {
+                newest = modified;
+                active = ToRecord(state);
+            }
+        }
+        return active;
     }
 
     internal static TResult WithBackupRetentionLock<TResult>(
@@ -330,7 +597,7 @@ public sealed class DurableUpdateAttemptStore
             using var stream = new MemoryStream(payload, writable: false);
             using var reader = new BinaryReader(stream);
             var journalVersion = reader.ReadInt32();
-            if (journalVersion != LegacyFormatVersion && journalVersion != FormatVersion)
+            if (journalVersion < LegacyFormatVersion || journalVersion > FormatVersion)
                 throw new InvalidDataException("Unsupported update attempt journal format.");
             var idBytes = reader.ReadBytes(16);
             if (idBytes.Length != 16) throw new InvalidDataException("Truncated update attempt identifier.");
@@ -353,13 +620,39 @@ public sealed class DurableUpdateAttemptStore
             var hasSnapshot = reader.ReadBoolean();
             var snapshotPath = hasSnapshot ? reader.ReadString() : null;
             string? snapshotManifestHash = null;
-            if (journalVersion >= FormatVersion && reader.ReadBoolean())
+            if (journalVersion >= SnapshotIdentityFormatVersion && reader.ReadBoolean())
             {
                 snapshotManifestHash = reader.ReadString();
                 if (snapshotManifestHash.Length != 64 ||
                     snapshotManifestHash.Any(character => !((character >= '0' && character <= '9') ||
                                                             (character >= 'A' && character <= 'F'))))
-                    throw new InvalidDataException("Invalid update snapshot manifest identity.");
+                    throw new InvalidDataException("Invalid update attempt snapshot manifest identity.");
+            }
+            var phase = UpdateAttemptPhase.NotStarted;
+            string? targetVersion = null;
+            string? packageDirectory = null;
+            long verificationDeadlineTicks = 0;
+            string? postInstallPathsHash = null;
+            int launcherPid = 0;
+            bool isForcibly = false;
+            if (journalVersion >= FormatVersion)
+            {
+                phase = (UpdateAttemptPhase)reader.ReadInt32();
+                if (!Enum.IsDefined(typeof(UpdateAttemptPhase), phase))
+                    throw new InvalidDataException("Invalid update attempt phase.");
+                if (reader.ReadBoolean()) targetVersion = reader.ReadString();
+                if (reader.ReadBoolean()) packageDirectory = reader.ReadString();
+                verificationDeadlineTicks = reader.ReadInt64();
+                if (reader.ReadBoolean())
+                {
+                    postInstallPathsHash = reader.ReadString();
+                    if (postInstallPathsHash.Length != 64 ||
+                        postInstallPathsHash.Any(character => !((character >= '0' && character <= '9') ||
+                                                                (character >= 'A' && character <= 'F'))))
+                        throw new InvalidDataException("Invalid post-install path inventory identity.");
+                }
+                launcherPid = reader.ReadInt32();
+                isForcibly = reader.ReadBoolean();
             }
             if (stream.Position != stream.Length) throw new InvalidDataException("Unexpected trailing update attempt data.");
             if ((status == DurableUpdateAttemptStatus.Pending) != (snapshotPath == null))
@@ -373,7 +666,14 @@ public sealed class DurableUpdateAttemptStore
                 ClaimId = claimId,
                 SnapshotPath = snapshotPath,
                 SnapshotManifestHash = snapshotManifestHash,
-                JournalVersion = journalVersion
+                JournalVersion = journalVersion,
+                Phase = phase,
+                TargetVersion = targetVersion,
+                PackageDirectory = packageDirectory,
+                VerificationDeadlineTicks = verificationDeadlineTicks,
+                PostInstallPathsHash = postInstallPathsHash,
+                LauncherPid = launcherPid,
+                IsForcibly = isForcibly
             };
         }
         catch (EndOfStreamException ex)
@@ -400,10 +700,23 @@ public sealed class DurableUpdateAttemptStore
                     if (state.ClaimId.HasValue) writer.Write(state.ClaimId.Value.ToByteArray());
                     writer.Write(state.SnapshotPath != null);
                     if (state.SnapshotPath != null) writer.Write(state.SnapshotPath);
-                    if (state.JournalVersion >= FormatVersion)
+                    if (state.JournalVersion >= SnapshotIdentityFormatVersion)
                     {
                         writer.Write(state.SnapshotManifestHash != null);
                         if (state.SnapshotManifestHash != null) writer.Write(state.SnapshotManifestHash);
+                    }
+                    if (state.JournalVersion >= FormatVersion)
+                    {
+                        writer.Write((int)state.Phase);
+                        writer.Write(state.TargetVersion != null);
+                        if (state.TargetVersion != null) writer.Write(state.TargetVersion);
+                        writer.Write(state.PackageDirectory != null);
+                        if (state.PackageDirectory != null) writer.Write(state.PackageDirectory);
+                        writer.Write(state.VerificationDeadlineTicks);
+                        writer.Write(state.PostInstallPathsHash != null);
+                        if (state.PostInstallPathsHash != null) writer.Write(state.PostInstallPathsHash);
+                        writer.Write(state.LauncherPid);
+                        writer.Write(state.IsForcibly);
                     }
                     writer.Flush();
                 }
@@ -434,8 +747,16 @@ public sealed class DurableUpdateAttemptStore
             throw new InvalidOperationException($"Attempt {state.AttemptId} is {state.Status}, expected {status}.");
     }
 
+    private static void RequirePhase(AttemptState state, UpdateAttemptPhase phase)
+    {
+        if (state.Phase != phase)
+            throw new InvalidOperationException($"Attempt {state.AttemptId} is in phase {state.Phase}, expected {phase}.");
+    }
+
     private static DurableUpdateAttemptRecord ToRecord(AttemptState state) =>
-        new(state.AttemptId, state.Status, state.SnapshotPath, state.Fence, state.ClaimId, state.SnapshotManifestHash);
+        new(state.AttemptId, state.Status, state.SnapshotPath, state.Fence, state.ClaimId, state.SnapshotManifestHash,
+            state.Phase, state.TargetVersion, state.PackageDirectory, state.VerificationDeadlineTicks,
+            state.PostInstallPathsHash, state.LauncherPid, state.IsForcibly);
 
     internal static bool PathsEqual(string left, string right) =>
         string.Equals(Path.GetFullPath(left), Path.GetFullPath(right),
@@ -458,6 +779,13 @@ public sealed class DurableUpdateAttemptStore
         public long Fence { get; set; }
         public Guid? ClaimId { get; set; }
         public int JournalVersion { get; set; } = FormatVersion;
+        public UpdateAttemptPhase Phase { get; set; } = UpdateAttemptPhase.NotStarted;
+        public string? TargetVersion { get; set; }
+        public string? PackageDirectory { get; set; }
+        public long VerificationDeadlineTicks { get; set; }
+        public string? PostInstallPathsHash { get; set; }
+        public int LauncherPid { get; set; }
+        public bool IsForcibly { get; set; }
     }
 }
 
@@ -479,7 +807,14 @@ public enum DurableUpdateAttemptCompletion
 public sealed class DurableUpdateAttemptRecord
 {
     internal DurableUpdateAttemptRecord(Guid attemptId, DurableUpdateAttemptStatus status, string? snapshotPath, long fence,
-        Guid? claimId, string? snapshotManifestHash)
+        Guid? claimId, string? snapshotManifestHash,
+        UpdateAttemptPhase phase = UpdateAttemptPhase.NotStarted,
+        string? targetVersion = null,
+        string? packageDirectory = null,
+        long verificationDeadlineTicks = 0,
+        string? postInstallPathsHash = null,
+        int launcherPid = 0,
+        bool isForcibly = false)
     {
         AttemptId = attemptId;
         Status = status;
@@ -487,6 +822,13 @@ public sealed class DurableUpdateAttemptRecord
         Fence = fence;
         ClaimId = claimId;
         SnapshotManifestHash = snapshotManifestHash;
+        Phase = phase;
+        TargetVersion = targetVersion;
+        PackageDirectory = packageDirectory;
+        VerificationDeadline = new DateTime(verificationDeadlineTicks, DateTimeKind.Utc);
+        PostInstallPathsHash = postInstallPathsHash;
+        LauncherPid = launcherPid;
+        IsForcibly = isForcibly;
     }
 
     public Guid AttemptId { get; }
@@ -495,6 +837,27 @@ public sealed class DurableUpdateAttemptRecord
     public long Fence { get; }
     public Guid? ClaimId { get; }
     public string? SnapshotManifestHash { get; }
+
+    /// <summary>Core-managed lifecycle phase; <see cref="UpdateAttemptPhase.NotStarted"/> for legacy records.</summary>
+    public UpdateAttemptPhase Phase { get; }
+
+    /// <summary>The version this attempt updates the main application to (set from <see cref="UpdateAttemptPhase.Downloading"/> on).</summary>
+    public string? TargetVersion { get; }
+
+    /// <summary>Directory holding this attempt's downloaded packages (set from <see cref="UpdateAttemptPhase.Downloading"/> on).</summary>
+    public string? PackageDirectory { get; }
+
+    /// <summary>UTC deadline after which an unconfirmed <see cref="UpdateAttemptPhase.Verifying"/> attempt is rolled back; <see cref="DateTime.MinValue"/> when not verifying.</summary>
+    public DateTime VerificationDeadline { get; }
+
+    /// <summary>SHA-256 identity of the post-install path inventory used for exact rollback; null until recorded.</summary>
+    public string? PostInstallPathsHash { get; }
+
+    /// <summary>Process ID of the application that claimed the install (0 when unknown).</summary>
+    public int LauncherPid { get; }
+
+    /// <summary>Whether the server marked this update as forced.</summary>
+    public bool IsForcibly { get; }
 }
 
 public sealed class DurableUpdateAttemptClaim

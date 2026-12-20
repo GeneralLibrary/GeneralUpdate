@@ -30,8 +30,14 @@ public sealed class PersistentUpdateReporter : IUpdateReporter
         if (_lockTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(lockTimeout));
     }
 
-    /// <summary>Persists the report before attempting to send the ordered queue.</summary>
-    public async Task ReportAsync(UpdateReport report, CancellationToken token = default)
+    /// <summary>Whether the queue currently holds at least one pending report.</summary>
+    public bool HasPending => PendingFiles().Length > 0;
+
+    /// <summary>
+    /// Persists the report without sending. Use together with <see cref="ReplayAsync"/>
+    /// when the caller must not block on network I/O.
+    /// </summary>
+    public async Task EnqueueAsync(UpdateReport report, CancellationToken token = default)
     {
         if (report == null) throw new ArgumentNullException(nameof(report));
         using (await AcquireLockAsync(token).ConfigureAwait(false))
@@ -64,6 +70,15 @@ public sealed class PersistentUpdateReporter : IUpdateReporter
             {
                 if (File.Exists(temp)) File.Delete(temp);
             }
+        }
+    }
+
+    /// <summary>Persists the report before attempting to send the ordered queue.</summary>
+    public async Task ReportAsync(UpdateReport report, CancellationToken token = default)
+    {
+        await EnqueueAsync(report, token).ConfigureAwait(false);
+        using (await AcquireLockAsync(token).ConfigureAwait(false))
+        {
             await ReplayLockedAsync(token).ConfigureAwait(false);
         }
     }

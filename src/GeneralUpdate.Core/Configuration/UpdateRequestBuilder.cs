@@ -58,12 +58,10 @@ namespace GeneralUpdate.Core.Configuration
         private string _installPath;
         private string _updateLogUrl;
         private string _reportUrl;
-        private string _bowl;
         private string _driverDirectory;
         private List<string> _blackFiles;
         private List<string> _blackFormats;
         private List<string> _skipDirectorys;
-        private Guid? _durableUpdateAttemptId;
 
         /// <summary>
         ///     Creates a <see cref="UpdateRequestBuilder" /> instance by loading settings from the
@@ -180,8 +178,6 @@ namespace GeneralUpdate.Core.Configuration
                     builder.SetUpdateLogUrl(config.UpdateLogUrl);
                 if (!string.IsNullOrWhiteSpace(config.ReportUrl))
                     builder.SetReportUrl(config.ReportUrl);
-                if (!string.IsNullOrWhiteSpace(config.Bowl))
-                    builder.SetBowl(config.Bowl);
                 if (!string.IsNullOrWhiteSpace(config.DriverDirectory))
                     builder.SetDriverDirectory(config.DriverDirectory);
                 if (config.Files != null)
@@ -190,8 +186,6 @@ namespace GeneralUpdate.Core.Configuration
                     builder.SetFormats(config.Formats);
                 if (config.Directories != null)
                     builder.SetDirectories(config.Directories);
-                if (config.DurableUpdateAttemptId.HasValue)
-                    builder.SetDurableUpdateAttemptId(config.DurableUpdateAttemptId.Value);
 
                 builder.SetInstallPath(string.IsNullOrWhiteSpace(config.InstallPath) ? AppDomain.CurrentDomain.BaseDirectory : config.InstallPath);
                 return builder;
@@ -220,18 +214,6 @@ namespace GeneralUpdate.Core.Configuration
                 GeneralTracer.Error($"UpdateRequestBuilder: unexpected error loading '{configPath}', falling back to parameter-based configuration.", ex);
                 return null;
             }
-        }
-
-        /// <summary>
-        ///     Enables durable update-attempt journaling for a caller-owned, pre-persisted ID.
-        ///     The ID must be unique and must never be reused.
-        /// </summary>
-        public UpdateRequestBuilder SetDurableUpdateAttemptId(Guid attemptId)
-        {
-            if (attemptId == Guid.Empty)
-                throw new ArgumentException("A non-empty durable update-attempt ID is required.", nameof(attemptId));
-            _durableUpdateAttemptId = attemptId;
-            return this;
         }
 
         /// <summary>
@@ -450,17 +432,6 @@ namespace GeneralUpdate.Core.Configuration
         }
 
         /// <summary>
-        ///     Sets the name of the conflicting process to terminate before the update.
-        /// </summary>
-        /// <param name="bowl">The process name to terminate before starting the update.</param>
-        /// <returns>The current <see cref="UpdateRequestBuilder" /> instance for chaining.</returns>
-        public UpdateRequestBuilder SetBowl(string bowl)
-        {
-            _bowl = bowl;
-            return this;
-        }
-
-        /// <summary>
         ///     Sets the directory path containing driver files.
         ///     Used for driver-based update functionality (Drive mode).
         /// </summary>
@@ -549,12 +520,10 @@ namespace GeneralUpdate.Core.Configuration
                     : _installPath,
                 UpdateLogUrl = _updateLogUrl,
                 ReportUrl = _reportUrl,
-                Bowl = _bowl,
                 DriverDirectory = _driverDirectory,
                 Files = _blackFiles ?? new List<string>(),
                 Formats = _blackFormats ?? new List<string>(),
-                Directories = _skipDirectorys ?? new List<string>(),
-                DurableUpdateAttemptId = _durableUpdateAttemptId
+                Directories = _skipDirectorys ?? new List<string>()
             };
 
             // 校验构建的配置

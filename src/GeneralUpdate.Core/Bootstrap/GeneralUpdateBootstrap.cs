@@ -15,6 +15,7 @@ using GeneralUpdate.Core.Ipc;
 using GeneralUpdate.Core.Differential;
 using GeneralUpdate.Core.Pipeline;
 using GeneralUpdate.Core.Network;
+using GeneralUpdate.Core.Scheduling;
 using GeneralUpdate.Core.StartupHealth;
 using GeneralUpdate.Differential;
 using GeneralUpdate.Differential.Differ;
@@ -47,14 +48,10 @@ namespace GeneralUpdate.Core;
 ///    → PatchMiddleware</c> for each update version.<br/>
 /// 6. <b>App launch</b> — the OS strategy starts the updated main application.
 /// </para>
-/// <para><b>Silent mode:</b> when <c>Option(Option.Silent, true)</c> is set on
-/// <see cref="AppType.Client"/>, launches a background poll loop via
-/// <see cref="Silent.SilentPollOrchestrator"/> and returns immediately. Updates are
-/// prepared on process exit.</para>
-/// <para><b>Extension points:</b> <see cref="AbstractBootstrap{TBootstrap, TStrategy}"/>
-/// provides fluent methods for injecting custom implementations of hooks, download
-/// components, network policies, and OS strategy.</para>
-/// </remarks>
+    /// <para><b>Extension points:</b> <see cref="AbstractBootstrap{TBootstrap, TStrategy}"/>
+    /// provides fluent methods for injecting custom implementations of hooks, download
+    /// components, network policies, and OS strategy.</para>
+    /// </remarks>
 /// <example>
 /// <para><b>Standard flow (Client):</b></para>
 /// <code>
@@ -90,14 +87,7 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
     private Func<UpdateInfoEventArgs, bool>? _updatePrecheck;
     private CancellationTokenSource? _cts;
     private DiffPipelineBuilder? _diffPipelineBuilder;
-    private Silent.SilentPollOrchestrator? _silentOrchestrator;
     private List<string> _syncedCustomHeaders = new();
-
-    /// <summary>
-    /// When silent mode is active, provides access to the background polling orchestrator.
-    /// Returns <c>null</c> in non-silent modes or before <see cref="LaunchAsync"/> is called.
-    /// </summary>
-    public Silent.SilentPollOrchestrator? SilentOrchestrator => _silentOrchestrator;
 
     public GeneralUpdateBootstrap()
     {
@@ -120,33 +110,97 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
 
     /// <summary>
     /// Dispatches the update workflow based on <see cref="AppType"/>.
-    /// <see cref="AppType.Client"/> with silent mode returns immediately after starting a
-    /// background poll; all other modes run synchronously.
     /// </summary>
     /// <returns>This bootstrap instance for chaining.</returns>
     public override async Task<GeneralUpdateBootstrap> LaunchAsync()
     {
         var appType = GetOption(Option.AppType);
         _configInfo.AppType = appType;
-        if (_configInfo.DurableUpdateAttemptId.HasValue &&
-            appType != AppType.Client && appType != AppType.Upgrade)
-            throw new InvalidOperationException("Durable update attempts are supported only by the built-in Client/Upgrade workflows.");
-
-        // Silent mode: start background poll and return immediately
-        if (appType == AppType.Client && GetOption(Option.Silent))
-        {
-            await LaunchSilentAsync().ConfigureAwait(false);
-            return this;
-        }
 
         return appType switch
         {
-            AppType.Client => await LaunchWithStrategy(new ClientStrategy()),
+            AppType.Client => await LaunchClientAsync(),
             AppType.Upgrade => await LaunchWithStrategy(new UpdateStrategy()),
             AppType.OssClient => await LaunchWithStrategy(new OssStrategy(AppType.OssClient)),
             AppType.OssUpgrade => await LaunchWithStrategy(new OssStrategy(AppType.OssUpgrade)),
             _ => await LaunchWithStrategy(new ClientStrategy())
         };
+    }
+
+    /// <summary>
+    /// Confirms the health of a verifying update attempt for this installation. Call from
+    /// the updated application once its business readiness checks have passed. Returns
+    /// <c>false</c> when no attempt is currently verifying or it already reached a terminal
+    /// outcome.
+    /// </summary>
+    public bool ConfirmHealthy()
+    {
+        try
+        {
+            var journal = new StartupHealth.DurableUpdateAttemptStore(_configInfo.InstallPath);
+            var record = journal.FindActiveAttempt();
+            if (record?.Phase != StartupHealth.UpdateAttemptPhase.Verifying) return false;
+            if (!journal.MarkCommitted(record.AttemptId)) return false;
+            journal.CleanupAttemptArtifacts(record);
+            GeneralTracer.Info($"GeneralUpdateBootstrap: attempt {record.AttemptId:N} confirmed healthy by the host.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"GeneralUpdateBootstrap: ConfirmHealthy failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    private async Task<GeneralUpdateBootstrap> LaunchClientAsync()
+    {
+        // The CTS stays alive for the bootstrap's lifetime: with polling enabled the
+        // background loop keeps running after LaunchAsync returns, and Cancel() must reach it.
+        _cts = new CancellationTokenSource();
+        var token = _cts.Token;
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            ApplyRuntimeOptions();
+
+            // ── Network-level extensions (global, applied before any HTTP call) ──
+            var sslPolicy = ResolveExtension<Security.ISslValidationPolicy>();
+            if (sslPolicy != null)
+            {
+                Network.HttpClientProvider.SetSslValidationPolicy(sslPolicy);
+            }
+            var authProvider = ResolveExtension<Security.IHttpAuthProvider>();
+            if (authProvider != null) Network.VersionService.SetDefaultAuthProvider(authProvider);
+
+            var strategy = new ClientStrategy { CancellationToken = token };
+            ConfigureStrategy(strategy);
+
+            var diagnosticUploader = CreateDiagnosticUploader();
+            strategy.DiagnosticUploader = diagnosticUploader;
+
+            var scheduler = new UpdateScheduler(
+                strategy, _configInfo,
+                GetOption(Option.PollInterval),
+                _configInfo.StartupHealthTimeout,
+                GetOption(Option.StartupVerificationEnabled),
+                ResolveExtension<Hooks.IStartupHealthHooks>(),
+                token,
+                diagnosticUploader);
+            strategy.SetReadyCallback(scheduler.HandleReadyNotificationAsync);
+
+            await scheduler.RunAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            GeneralTracer.Info("LaunchClientAsync: update cancelled by caller.");
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Error("LaunchClientAsync failed.", ex);
+            EventManager.Instance.Dispatch(this, new ExceptionEventArgs(ex, ex.Message));
+        }
+
+        return this;
     }
 
     private async Task<GeneralUpdateBootstrap> LaunchWithStrategy(IStrategy roleStrategy)
@@ -174,6 +228,11 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
                 cancellable.CancellationToken = token;
 
             roleStrategy.Create(_configInfo);
+
+            // The updater process has no host configuration of its own: the diagnostic
+            // endpoint rides in the contract, so apply/rollback failures upload too.
+            if (roleStrategy is UpdateStrategy updateStrategy)
+                updateStrategy.DiagnosticUploader = CreateDiagnosticUploader();
 
             await roleStrategy.ExecuteAsync();
         }
@@ -230,7 +289,7 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
         if (appType != AppType.Upgrade)
         {
             // Cleanup temp directories from previous runs (older than 24h) to
-            // prevent disk accumulation from silent-mode polling or crashes.
+            // prevent disk accumulation from crashed update processes.
             StorageManager.CleanupOldTempDirectories();
             _configInfo.TempPath = StorageManager.GetTempDirectory("upgrade_temp");
             InitBlackPolicy();
@@ -369,16 +428,6 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
 
     private void InitializeFromEnvironment()
     {
-        var requiredAttemptValue = Environment.GetEnvironmentVariable(
-            DurableUpdateAttemptStore.RequiredAttemptIdEnvironmentVariable);
-        Guid? requiredAttemptId = null;
-        if (!string.IsNullOrEmpty(requiredAttemptValue))
-        {
-            if (!Guid.TryParse(requiredAttemptValue, out var parsedAttemptId) || parsedAttemptId == Guid.Empty)
-                throw new InvalidDataException("The required durable update-attempt identity is invalid.");
-            requiredAttemptId = parsedAttemptId;
-        }
-
         // Read ProcessContract via AES-encrypted file IPC.
         // The Upgrade process is only ever launched by the Client — no IPC means
         // there is nothing to do. The Client's manifest.json flows through IPC,
@@ -390,8 +439,6 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
         }
         catch (Exception ex)
         {
-            if (requiredAttemptId.HasValue)
-                throw new InvalidDataException("The required durable update process contract could not be read.", ex);
             // Corrupted / unreadable IPC file (e.g. leftover from a crashed
             // previous run, or parallel test execution) — treat as "no IPC data".
             GeneralTracer.Warn($"Failed to read IPC process contract: {ex.Message}");
@@ -400,8 +447,6 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
 
         if (processInfo == null)
         {
-            if (requiredAttemptId.HasValue)
-                throw new InvalidDataException("The required durable update process contract is missing or unreadable.");
             // Normal when running standalone (no update in progress). A locked IPC file
             // also surfaces here as null — the Warn inside IpcEncryption distinguishes it.
             GeneralTracer.Debug("InitializeFromEnvironment: no IPC process contract found, nothing to do.");
@@ -410,10 +455,6 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
 
         try
         {
-            if (processInfo.DurableUpdateAttemptId.HasValue && !requiredAttemptId.HasValue)
-                throw new InvalidDataException("A durable update contract requires an out-of-band attempt identity.");
-            if (requiredAttemptId.HasValue && processInfo.DurableUpdateAttemptId != requiredAttemptId)
-                throw new InvalidDataException("The update process contract does not match the required durable attempt identity.");
             var encoding = !string.IsNullOrEmpty(processInfo.CompressEncoding)
                 ? Encoding.GetEncoding(processInfo.CompressEncoding)
                 : Encoding.UTF8;
@@ -442,47 +483,23 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
                 UpdatePath = processInfo.UpdatePath,
                 LaunchClientAfterUpdate = processInfo.LaunchClientAfterUpdate,
                 ReportType = processInfo.ReportType,
-                DurableUpdateAttemptId = processInfo.DurableUpdateAttemptId,
-                AttemptJournalDirectory = processInfo.AttemptJournalDirectory,
-                SnapshotManifestHash = processInfo.SnapshotManifestHash,
-                DisableLegacyRollback = processInfo.DisableLegacyRollback,
+                DiagnosticUploadEnabled = !string.IsNullOrWhiteSpace(processInfo.DiagnosticUploadUrl),
+                DiagnosticUploadUrl = processInfo.DiagnosticUploadUrl,
+                DiagnosticUploadHeaders = processInfo.DiagnosticUploadHeaders,
+                DiagnosticUploadFormFields = processInfo.DiagnosticUploadFormFields,
+                DiagnosticEventLogWindow = processInfo.DiagnosticEventLogWindowSeconds > 0
+                    ? TimeSpan.FromSeconds(processInfo.DiagnosticEventLogWindowSeconds)
+                    : TimeSpan.FromHours(24),
+                StateDirectory = processInfo.StateDirectory,
                 Files = processInfo.Files ?? BlackDefaults.DefaultFiles,
                 Formats = processInfo.Formats ?? BlackDefaults.DefaultFormats,
                 Directories = processInfo.Directories ?? BlackDefaults.DefaultDirectories
             };
 
-            if (processInfo.DurableUpdateAttemptId.HasValue)
-            {
-                if (processInfo.DurableUpdateAttemptId.Value == Guid.Empty)
-                    throw new InvalidDataException("The update process contract contains an empty durable attempt ID.");
-                var expectedJournal = DurableUpdateAttemptStore.GetDirectory(processInfo.InstallPath);
-                if (string.IsNullOrWhiteSpace(processInfo.AttemptJournalDirectory) ||
-                    !DurableUpdateAttemptStore.PathsEqual(processInfo.AttemptJournalDirectory, expectedJournal))
-                    throw new InvalidDataException("The update process contract has a mismatched attempt journal directory.");
-                if (!processInfo.DisableLegacyRollback)
-                    throw new InvalidDataException("A durable update attempt must disable the legacy Core rollback path.");
-                if (!string.IsNullOrWhiteSpace(processInfo.Bowl))
-                    throw new InvalidDataException("Durable update attempts cannot run with a configured Bowl process.");
-                var attempt = new DurableUpdateAttemptStore(processInfo.InstallPath)
-                    .GetAttempt(processInfo.DurableUpdateAttemptId.Value);
-                if (attempt.Status != DurableUpdateAttemptStatus.SnapshotBound ||
-                    string.IsNullOrWhiteSpace(attempt.SnapshotPath) ||
-                    !DurableUpdateAttemptStore.PathsEqual(attempt.SnapshotPath, processInfo.BackupDirectory) ||
-                    !Directory.Exists(attempt.SnapshotPath))
-                    throw new InvalidDataException("The update process contract does not match the journal's bound snapshot.");
-                if (string.IsNullOrWhiteSpace(processInfo.SnapshotManifestHash))
-                    throw new InvalidDataException("The update process contract is missing the bound snapshot content identity.");
-                new DurableUpdateAttemptStore(processInfo.InstallPath).VerifySnapshotContent(
-                    processInfo.DurableUpdateAttemptId.Value, processInfo.BackupDirectory, processInfo.SnapshotManifestHash);
-            }
-
             StorageManager.BlackMatcher = BlackMatcher.FromConfigInfo(_configInfo);
         }
         catch (Exception ex)
         {
-            if (requiredAttemptId.HasValue || processInfo.DurableUpdateAttemptId.HasValue)
-                throw new InvalidDataException("Failed to validate the durable update attempt process contract.", ex);
-
             // Corrupted / incompatible IPC data (e.g. from a mismatched version
             // of the sender, or stale test data) — treat as "no IPC data".
             GeneralTracer.Warn($"Failed to map IPC process contract: {ex.Message}");
@@ -516,68 +533,29 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
         _configInfo.RetryInterval = GetOption(Option.RetryInterval);
         _configInfo.VerifyChecksum = GetOption(Option.VerifyChecksum);
         _configInfo.DiffMode = GetOption(Option.DiffMode);
-    }
-
-    /// <summary>
-    /// Silent update mode — starts a background poll loop and returns immediately.
-    /// Uses the same fully-configured <see cref="ClientStrategy"/> as the standard flow;
-    /// the orchestrator only adds polling and deferred-upgrade-on-exit on top.
-    /// </summary>
-    private async Task<GeneralUpdateBootstrap> LaunchSilentAsync()
-    {
-        GeneralTracer.Info("GeneralUpdateBootstrap: starting silent mode.");
-
-        // Silent mode also owns a CTS so Cancel() stops the background poll/update work.
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
-
-        ApplyRuntimeOptions();
-
-        // Network-level extensions (global, applied before any HTTP call)
-        var sslPolicy = ResolveExtension<Security.ISslValidationPolicy>();
-        if (sslPolicy != null)
-        {
-            Network.HttpClientProvider.SetSslValidationPolicy(sslPolicy);
-        }
-        var authProvider = ResolveExtension<Security.IHttpAuthProvider>();
-        if (authProvider != null) Network.VersionService.SetDefaultAuthProvider(authProvider);
-
-        var strategy = new ClientStrategy
-        {
-            CancellationToken = token
-        };
-        ConfigureStrategy(strategy);
-
-        strategy.LaunchAfterPrepare = false;
-
-        var pollMinutes = GetOption(Option.SilentPollIntervalMinutes);
-        var launchClient = GetOption(Option.LaunchClientAfterUpdate);
-        var silentOptions = new Silent.SilentOptions
-        {
-            PollInterval = TimeSpan.FromMinutes(pollMinutes),
-            LaunchClientAfterUpdate = launchClient
-        };
-
-        var orchestrator = new Silent.SilentPollOrchestrator(strategy, _configInfo, silentOptions);
-        _silentOrchestrator = orchestrator;
-        await orchestrator.StartAsync().ConfigureAwait(false);
-        GeneralTracer.Info("GeneralUpdateBootstrap: silent update mode started, returning to caller.");
-
-        return this;
+        _configInfo.StartupHealthTimeout = GetOption(Option.StartupHealthTimeout);
+        if (_configInfo.StartupHealthTimeout <= TimeSpan.Zero)
+            _configInfo.StartupHealthTimeout = TimeSpan.FromSeconds(120);
+        // Diagnostic upload and state-directory settings come from the UpdateRequest
+        // (non-functional deployment parameters travel with the configuration object,
+        // not through Option). On the updater path the contract has already populated
+        // them from the client process; the host-side defaults live in the property
+        // initializers of UpdateConfiguration.
+        if (_configInfo.DiagnosticEventLogWindow <= TimeSpan.Zero)
+            _configInfo.DiagnosticEventLogWindow = TimeSpan.FromHours(24);
     }
 
     /// <summary>
     /// Applies all registered extensions (hooks, reporter, download components,
-    /// DiffPipeline, custom OS strategy) to a role strategy. Shared by the standard
-    /// and silent boot paths so they are always configured identically.
+    /// DiffPipeline, custom OS strategy) to a role strategy. Shared by every
+    /// boot path so they are always configured identically.
     /// </summary>
     private void ConfigureStrategy(IStrategy roleStrategy)
     {
         var hooks = ResolveExtension<Hooks.IUpdateHooks>() ?? new Hooks.NoOpUpdateHooks();
         roleStrategy.Hooks = hooks;
 
-        var reporter = ResolveExtension<Download.Reporting.IUpdateReporter>() ??
-                       new Download.Reporting.HttpUpdateReporter();
+        var reporter = ResolveExtension<Download.Reporting.IUpdateReporter>() ?? CreateDefaultReporter();
         if (reporter is Download.Reporting.HttpUpdateReporter httpReporter)
             httpReporter.ReportUrl = _configInfo.ReportUrl;
         roleStrategy.Reporter = reporter;
@@ -621,6 +599,49 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
                 case ClientStrategy cs: cs.SetOsStrategy(customOsStrategy); break;
                 case UpdateStrategy us: us.SetOsStrategy(customOsStrategy); break;
             }
+        }
+    }
+
+    /// <summary>
+    /// Creates the default write-ahead reporter: reports are first persisted into the
+    /// installation's queue directory and then sent in the background, so a transient
+    /// network failure never loses an update outcome. Falls back to direct HTTP reporting
+    /// when the state directory cannot be created.
+    /// </summary>
+    private Download.Reporting.IUpdateReporter CreateDefaultReporter()
+    {
+        var http = new Download.Reporting.HttpUpdateReporter { ReportUrl = _configInfo.ReportUrl };
+        try
+        {
+            var stateRoot = FileSystem.UpdateStateDirectory.ForInstall(
+                _configInfo.InstallPath, _configInfo.StateDirectory);
+            return new Download.Reporting.OutboxUpdateReporter(
+                FileSystem.UpdateStateDirectory.ReportsDirectory(stateRoot), http);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"GeneralUpdateBootstrap: state directory unavailable, falling back to direct reporting: {ex.Message}");
+            return http;
+        }
+    }
+
+    /// <summary>
+    /// Creates the diagnostic uploader when the host enabled diagnostic upload with a
+    /// complete endpoint configuration; returns null (report-only behavior) otherwise.
+    /// </summary>
+    private Diagnostics.DiagnosticUploader? CreateDiagnosticUploader()
+    {
+        try
+        {
+            var stateRoot = FileSystem.UpdateStateDirectory.ForInstall(
+                _configInfo.InstallPath, _configInfo.StateDirectory);
+            return Diagnostics.DiagnosticUploader.TryCreate(_configInfo, stateRoot,
+                (int)GeneralUpdate.Core.Strategy.OsStrategyResolver.GetPlatform());
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"GeneralUpdateBootstrap: diagnostic uploader unavailable — {ex.Message}");
+            return null;
         }
     }
 
@@ -708,6 +729,19 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
     /// <returns>This bootstrap instance for chaining.</returns>
     public GeneralUpdateBootstrap AddListenerException(
         Action<object, ExceptionEventArgs> cb) => AddListener(cb);
+
+    /// <summary>
+    /// Registers a callback for the ready-to-install notification, raised when an update
+    /// has been downloaded, verified and staged. Handlers may block (e.g. show a modal
+    /// dialog); the scheduler waits for all handlers to return before reading
+    /// <see cref="Event.UpdateReadyEventArgs.InstallNow"/>. Any handler setting it to
+    /// <c>true</c> installs immediately; the default (and the outcome when a handler
+    /// throws) installs at process exit. The event is raised on a background thread.
+    /// </summary>
+    /// <param name="cb">The callback to invoke.</param>
+    /// <returns>This bootstrap instance for chaining.</returns>
+    public GeneralUpdateBootstrap AddListenerUpdateReady(
+        Action<object, Event.UpdateReadyEventArgs> cb) => AddListener(cb);
 
     /// <summary>
     /// Registers a callback for update-information events, providing version metadata

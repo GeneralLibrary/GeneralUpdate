@@ -132,7 +132,6 @@ namespace GeneralUpdate.Core.Configuration
         /// <param name="updateVersions">The list of version information to update; must not be empty.</param>
         /// <param name="reportUrl">The URL for reporting update status.</param>
         /// <param name="backupDirectory">The directory path for backup files.</param>
-        /// <param name="bowl">The process name to terminate before the update.</param>
         /// <param name="scheme">The URL scheme for update requests.</param>
         /// <param name="token">The authentication token.</param>
         /// <param name="authScheme">Explicitly selects the HTTP authentication method.</param>
@@ -168,7 +167,6 @@ namespace GeneralUpdate.Core.Configuration
             , List<VersionEntry> updateVersions
             , string reportUrl
             , string backupDirectory
-            , string bowl
             , string scheme
             , string token
             , Security.AuthScheme authScheme
@@ -209,7 +207,6 @@ namespace GeneralUpdate.Core.Configuration
             BackupDirectory = backupDirectory ?? throw new ArgumentNullException(nameof(backupDirectory));
 
             // Set optional parameters
-            Bowl = bowl;
             Scheme = scheme;
             Token = token;
             AuthScheme = authScheme;
@@ -318,13 +315,6 @@ namespace GeneralUpdate.Core.Configuration
         public string BackupDirectory { get; set; }
 
         /// <summary>
-        ///     The name of the process to terminate before starting the update.
-        ///     Typically used to shut down conflicting background processes that may hold file locks.
-        /// </summary>
-        [JsonPropertyName("Bowl")]
-        public string Bowl { get; set; }
-
-        /// <summary>
         ///     The URL scheme used for communicating with the update server (e.g., "http", "https").
         /// </summary>
         [JsonPropertyName("Scheme")]
@@ -404,23 +394,30 @@ namespace GeneralUpdate.Core.Configuration
         [JsonPropertyName("ReportType")]
         public int ReportType { get; set; } = 1;
 
-        /// <summary>Caller-owned durable update-attempt ID; null keeps legacy behavior.</summary>
-        [JsonPropertyName("DurableUpdateAttemptId")]
-        public Guid? DurableUpdateAttemptId { get; set; }
+        /// <summary>
+        ///     Diagnostic upload endpoint carried to the updater so it can upload full
+        ///     diagnostic bundles on apply/rollback failure. Empty disables diagnostic upload.
+        /// </summary>
+        [JsonPropertyName("DiagnosticUploadUrl")]
+        public string? DiagnosticUploadUrl { get; set; }
 
-        /// <summary>SHA-256 identity of the bound durable snapshot manifest.</summary>
-        [JsonPropertyName("SnapshotManifestHash")]
-        public string? SnapshotManifestHash { get; set; }
+        /// <summary>Extra HTTP headers for diagnostic upload requests (host-identity semantics stay host-side).</summary>
+        [JsonPropertyName("DiagnosticUploadHeaders")]
+        public Dictionary<string, string>? DiagnosticUploadHeaders { get; set; }
 
-        /// <summary>Stable local journal directory for the durable update attempt.</summary>
-        [JsonPropertyName("AttemptJournalDirectory")]
-        public string? AttemptJournalDirectory { get; set; }
+        /// <summary>Extra multipart form fields for diagnostic upload requests.</summary>
+        [JsonPropertyName("DiagnosticUploadFormFields")]
+        public Dictionary<string, string>? DiagnosticUploadFormFields { get; set; }
+
+        /// <summary>Event-log collection window (seconds) for diagnostic bundles; 0 falls back to 24 hours.</summary>
+        [JsonPropertyName("DiagnosticEventLogWindowSeconds")]
+        public int DiagnosticEventLogWindowSeconds { get; set; }
 
         /// <summary>
-        /// Requests that cooperating consumers suppress their legacy automatic rollback.
-        /// This is a protocol declaration, not proof that an external consumer honors it.
+        ///     State-root override carried to the updater so both processes resolve the
+        ///     same packages/report/diagnostics directories. Null keeps the default.
         /// </summary>
-        [JsonPropertyName("DisableLegacyRollback")]
-        public bool DisableLegacyRollback { get; set; }
+        [JsonPropertyName("StateDirectory")]
+        public string? StateDirectory { get; set; }
     }
 }

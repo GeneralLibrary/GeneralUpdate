@@ -25,6 +25,10 @@ public class PushPayload : VersionIdentity
     [JsonPropertyName("Password")]
     public string? Password { get; set; }
 
+    /// <summary>Base64 RSA-SHA256 signature over the package's SHA-256 digest; optional.</summary>
+    [JsonPropertyName("Signature")]
+    public string? Signature { get; set; }
+
     [JsonPropertyName("IsForcibly")]
     public bool? IsForcibly { get; set; }
 

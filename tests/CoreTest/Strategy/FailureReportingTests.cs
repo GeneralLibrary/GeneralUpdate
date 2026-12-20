@@ -42,7 +42,7 @@ public class FailureReportingTests : IDisposable
         var source = new Mock<IDownloadSource>();
         source.Setup(s => s.ListAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new DownloadSourceResult { Assets = assets });
-        var client = new ClientStrategy { DownloadSource = source.Object, Reporter = reporter, LaunchAfterPrepare = false };
+        var client = new ClientStrategy { DownloadSource = source.Object, Reporter = reporter };
         client.SetOrchestrator(new DefaultDownloadOrchestrator(http, new DownloadOrchestratorOptions { VerifyChecksum = true }));
         client.SetReportType(2);
         client.Create(NewContext());
@@ -217,10 +217,8 @@ public class FailureReportingTests : IDisposable
         }
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task RealFallback_CoveredChainCannotOverwriteFailureOrReportDurableSuccess(bool durable)
+    [Fact]
+    public async Task RealFallback_CoveredChainCannotOverwriteFailureOrReportDurableSuccess()
     {
         var packages = Path.Combine(_root, "packages");
         var install = Path.Combine(_root, "install");
@@ -239,8 +237,6 @@ public class FailureReportingTests : IDisposable
         context.InstallPath = install;
         context.TempPath = packages;
         context.ReportType = 2;
-        context.DurableUpdateAttemptId = durable ? Guid.NewGuid() : null;
-        context.DisableLegacyRollback = durable;
         context.UpdateVersions = new()
         {
             new() { Name = "broken", Version = "1.5.0", RecordId = 303, AppType = (int)AppType.Client,
@@ -263,11 +259,8 @@ public class FailureReportingTests : IDisposable
         Assert.Equal((int)UpdateStatus.Failure, failure.Status);
         Assert.Equal(2, failure.Type);
         Assert.Equal(FailureCategory.Extract, failure.Category);
-        if (durable)
-            Assert.DoesNotContain(reporter.Reports, r => r.Status == (int)UpdateStatus.Success);
-        else
-            Assert.Equal(new[] { 101, 404 }, reporter.Reports.Where(r => r.Status == (int)UpdateStatus.Success)
-                .Select(r => r.RecordId));
+        Assert.Equal(new[] { 101, 404 }, reporter.Reports.Where(r => r.Status == (int)UpdateStatus.Success)
+            .Select(r => r.RecordId));
     }
 
     [Fact]

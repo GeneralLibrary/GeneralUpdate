@@ -32,7 +32,6 @@ public class ProcessContractProviderTests
                 updateVersions: new List<VersionEntry> { new() { Version = "1.0.0", Name = "test" } },
                 reportUrl: "https://example.com/report",
                 backupDirectory: "/tmp/backup",
-                bowl: "",
                 scheme: "",
                 token: "",
                 authScheme: AuthScheme.Hmac,

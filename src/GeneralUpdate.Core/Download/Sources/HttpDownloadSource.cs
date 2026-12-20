@@ -191,6 +191,7 @@ public class HttpDownloadSource : Abstractions.IDownloadSource
             AuthToken: v.AuthToken,
             Format: v.Format,
             Password: v.Password,
+            Signature: v.Signature,
             VersionContext: v
         )
         {

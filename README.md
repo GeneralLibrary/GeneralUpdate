@@ -1,4 +1,4 @@
-﻿<div align="center">
+<div align="center">
 
 
 ![](./imgs/LOGO白1.png)
@@ -93,7 +93,7 @@ Special thanks to the authors of the following open source projects for contribu
 | 🚀 `generalupdate-init` | `/generalupdate-init` | Dual-project scaffold + Bootstrap config |
 | 🎨 `generalupdate-ui` | `/generalupdate-ui` | Auto-detect UI framework, generate full-state update window |
 | ⚙️ `generalupdate-strategy` | `/generalupdate-strategy` | 6-strategy decision tree with platform matrix |
-| 🔧 `generalupdate-advanced` | `/generalupdate-advanced` | 10+ extension points, IPC, Bowl, AOT |
+| 🔧 `generalupdate-advanced` | `/generalupdate-advanced` | 10+ extension points, IPC, AOT |
 | 🩺 `generalupdate-troubleshoot` | `/generalupdate-troubleshoot` | 50+ known issues diagnosis |
 
 

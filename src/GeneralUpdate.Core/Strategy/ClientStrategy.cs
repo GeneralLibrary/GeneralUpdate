@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -13,9 +13,8 @@ using GeneralUpdate.Core.FileSystem;
 using GeneralUpdate.Core.JsonContext;
 using GeneralUpdate.Core.Ipc;
 using GeneralUpdate.Core.Pipeline;
-using GeneralUpdate.Core.Utilities;
 using GeneralUpdate.Core.StartupHealth;
-using GeneralUpdate.Core.Ipc;
+using GeneralUpdate.Core.Utilities;
 
 namespace GeneralUpdate.Core.Strategy;
 
@@ -85,12 +84,22 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     private int _upgradeRecordId;
     private int? _reportTypeOverride;
     private int _reportType = 1; // 1=Upgrade(active poll), 2=Push(SignalR push)
+    private Guid _attemptId;
+    private bool _isForcibly;
+    private Func<UpdateReadyEventArgs, Guid, Task>? _readyCallback;
+
     /// <summary>
-    /// When <c>false</c>, skips <see cref="LaunchUpgradeProcessAsync"/> in MainOnly / Both scenarios.
-    /// The caller (e.g. <see cref="Silent.SilentPollOrchestrator"/>) is responsible for launching the
-    /// upgrade process at a later point. Default is <c>true</c> — standard immediate-launch behaviour.
+    /// Registers the scheduler callback invoked after an update is staged and the ready
+    /// notification was dispatched. The callback performs the install decision
+    /// (immediately or at process exit).
     /// </summary>
-    public bool LaunchAfterPrepare { get; set; } = true;
+    internal void SetReadyCallback(Func<UpdateReadyEventArgs, Guid, Task> callback) => _readyCallback = callback;
+
+    /// <summary>
+    /// Optional diagnostic uploader: when configured (host opted in), update failures
+    /// build and persist a full diagnostic bundle (schema 3) for later upload.
+    /// </summary>
+    internal Diagnostics.DiagnosticUploader? DiagnosticUploader { get; set; }
 
     /// <summary>
     /// After <see cref="ExecuteAsync"/> completes, <c>true</c> indicates that client packages were
@@ -265,16 +274,15 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     }
 
     /// <summary>
-    /// Entry method for executing the client update process. Cleans up conflicting processes, executes the standard workflow,
+    /// Entry method for executing the client update process. Executes the standard workflow
     /// and triggers error events and reports on exceptions.
     /// </summary>
     /// <returns>A task that represents the asynchronous operation.</returns>
     /// <exception cref="InvalidOperationException">Thrown when the strategy has not been configured via <see cref="Create"/>.</exception>
     /// <remarks>
     /// <para>Execution flow:</para>
-    /// <para>1. Calls <see cref="CallSmallBowlHomeAsync"/> to shut down potentially conflicting upgrade processes (Bowl).</para>
-    /// <para>2. Calls <see cref="ExecuteWorkflowAsync"/> to execute the core update workflow.</para>
-    /// <para>3. If the above steps throw an exception, safely invokes in order: error hook, failure report, log, and event dispatch.</para>
+    /// <para>1. Calls <see cref="ExecuteWorkflowAsync"/> to execute the core update workflow.</para>
+    /// <para>2. If the above steps throw an exception, safely invokes in order: error hook, failure report, log, and event dispatch.</para>
     /// <para>All exceptions are caught and dispatched as <see cref="ExceptionEventArgs"/> via <see cref="EventManager"/> without propagating upward.</para>
     /// </remarks>
     public async Task ExecuteAsync()
@@ -283,16 +291,18 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
 
         HasPreparedClientUpdate = false;
         _downloadFailuresReported = false;
+        _attemptId = Guid.Empty;
+        _isForcibly = false;
 
         try
         {
             GeneralTracer.Debug("ClientStrategy.ExecuteAsync start.");
-            EnsureDurableAttemptSupported();
-            await CallSmallBowlHomeAsync(_configInfo.Bowl);
             await ExecuteWorkflowAsync();
         }
         catch (Exception ex)
         {
+            AbandonAttempt();
+            CaptureDiagnosticFailure("Update", null, ex);
             var errCtx = BuildUpdateContext();
             await SafeOnUpdateErrorAsync(errCtx, ex).ConfigureAwait(false);
             if (!_downloadFailuresReported)
@@ -421,7 +431,6 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     /// </remarks>
     private async Task ExecuteStandardWorkflowAsync()
     {
-        EnsureDurableAttemptSupported();
         GeneralTracer.Info(
             $"ClientStrategy: validating client={_configInfo!.ClientVersion}, upgrade={_configInfo.UpgradeClientVersion}");
 
@@ -571,7 +580,7 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         var updateInfoArgs = new UpdateInfoEventArgs(versionResp);
 
         // Capture RecordIds per AppType for status reporting.
-        // Client packages are reported by UpdateStrategy (Bowl) via IPC; Upgrade packages
+        // Client packages are reported by UpdateStrategy via IPC; Upgrade packages
         // are applied in-place and reported by ClientStrategy.
         //
         // Note: _mainRecordId treats null AppType as Client (matching the fallback in
@@ -602,24 +611,9 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         await SafeReportUpdateStartedAsync(hooksCtx).ConfigureAwait(false);
 
         InitBlackPolicy();
-        _configInfo.TempPath = StorageManager.GetTempDirectory("main_temp");
-        _configInfo.BackupDirectory = Path.Combine(_configInfo.InstallPath, StorageManager.BackupRootDirectory,
-            StorageManager.GetBackupDirectoryName());
-        var attemptStore = (DurableUpdateAttemptStore?)null;
-        if (_configInfo.DurableUpdateAttemptId.HasValue)
-        {
-            if (_configInfo.DurableUpdateAttemptId.Value == Guid.Empty)
-                throw new InvalidOperationException("DurableUpdateAttemptId must be non-empty.");
-            if (_configInfo.BackupEnabled == false)
-                throw new InvalidOperationException("A durable update attempt requires backups to be enabled.");
 
-            _configInfo.BackupDirectory += "-" + _configInfo.DurableUpdateAttemptId.Value.ToString("N");
-            _configInfo.DisableLegacyRollback = true;
-            _configInfo.AttemptJournalDirectory = DurableUpdateAttemptStore.GetDirectory(_configInfo.InstallPath);
-            attemptStore = new DurableUpdateAttemptStore(_configInfo.InstallPath);
-        }
-
-        // Check failed version
+        // Check failed version before any attempt state is created — a known-failed
+        // version must not open a new journal attempt.
         if (!string.IsNullOrEmpty(_configInfo.LastVersion) && CheckFail(_configInfo.LastVersion))
         {
             GeneralTracer.Warn(
@@ -627,39 +621,33 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
             return;
         }
 
-        // Create the durable attempt and reserve its exact snapshot before copying begins.
-        // The reservation also protects a partially-created path from concurrent retention.
-        if (attemptStore != null)
+        // ════════════════════════════════════════════════════════════════════
+        // Attempt lifecycle. Journal-managed flow (default): packages download into a
+        // per-attempt state directory and an attempt record tracks the phases
+        // Downloading → Ready → Installing → Verifying → Committed/RolledBack.
+        // With backups explicitly disabled there is no rollback capability, so the
+        // journal is not used and the flow degrades to the legacy immediate launch.
+        // ════════════════════════════════════════════════════════════════════
+        var useJournal = _configInfo.BackupEnabled != false && scenario != UpdateScenario.UpgradeOnly;
+        DurableUpdateAttemptStore? journal = null;
+        if (useJournal)
         {
-            var attemptId = _configInfo.DurableUpdateAttemptId!.Value;
-            attemptStore.Begin(attemptId);
-            attemptStore.ReserveSnapshot(attemptId, _configInfo.BackupDirectory);
-        }
-
-        // Backup — conditionally skipped when BackupEnabled is false
-        if (_configInfo.BackupEnabled != false)
-        {
-            Backup();
-            if (attemptStore != null)
-            {
-                attemptStore.BindSnapshot(_configInfo.DurableUpdateAttemptId!.Value, _configInfo.BackupDirectory);
-                _configInfo.SnapshotManifestHash = attemptStore.GetAttempt(_configInfo.DurableUpdateAttemptId.Value)
-                    .SnapshotManifestHash ?? throw new InvalidDataException("The durable backup has no content identity.");
-            }
-            StorageManager.CleanBackup(_configInfo.InstallPath, keepVersions: 3);
+            journal = new DurableUpdateAttemptStore(_configInfo.InstallPath);
+            _attemptId = journal.BeginAttempt();
+            _configInfo.TempPath = UpdateStateDirectory.PackagesDirectory(
+                UpdateStateDirectory.ForInstall(_configInfo.InstallPath, _configInfo.StateDirectory), _attemptId);
+            journal.MarkDownloading(_attemptId, _configInfo.LastVersion!, _configInfo.TempPath, downloadPlan.IsForcibly);
+            _isForcibly = downloadPlan.IsForcibly;
         }
         else
         {
-            GeneralTracer.Info("ClientStrategy: backup skipped (BackupEnabled=false).");
+            _configInfo.TempPath = StorageManager.GetTempDirectory("main_temp");
         }
+        _configInfo.BackupDirectory = Path.Combine(_configInfo.InstallPath, StorageManager.BackupRootDirectory,
+            StorageManager.GetBackupDirectoryName());
 
         _osStrategy!.Create(_configInfo);
 
-        // ════════════════════════════════════════════════════════════════════
-        // Download + Apply with CVP fallback to chain.
-        // If the CVP download OR apply fails, retry with chain packages
-        // from the cached original response without a second server request.
-        // ════════════════════════════════════════════════════════════════════
         var orchOptions = Download.Models.DownloadOrchestratorOptions.From(_configInfo);
 
         async Task<Download.Abstractions.DownloadReport> ExecuteDownloadAsync(Download.Models.DownloadPlan plan)
@@ -681,167 +669,254 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
             }
         }
 
-        // Download + report + build version lists + scenario dispatch
-        async Task DownloadAndApplyAsync(Download.Models.DownloadPlan plan, UpdateScenario sc)
+        // ── Download ──
+        // Merge fallback full packages into the download plan so they are available
+        // locally if a chain package fails and needs fallback.
+        var allAssets = downloadPlan.Assets.Concat(downloadPlan.FallbackFulls)
+                                          .GroupBy(a => a.Url)
+                                          .Select(g => g.First())
+                                          .ToList();
+        var mergedPlan = new Download.Models.DownloadPlan(allAssets, downloadPlan.IsForcibly);
+
+        GeneralTracer.Info($"ClientStrategy: downloading {mergedPlan.Assets.Count} asset(s) ({downloadPlan.Assets.Count} primary + {downloadPlan.FallbackFulls.Count} fallback).");
+        var downloadReport = await ExecuteDownloadAsync(mergedPlan).ConfigureAwait(false);
+
+        if (downloadReport.FailedCount > 0)
         {
-            // Merge fallback full packages into the download plan so they are
-            // available locally if a chain package fails and needs fallback.
-            var allAssets = plan.Assets.Concat(plan.FallbackFulls)
-                                      .GroupBy(a => a.Url)
-                                      .Select(g => g.First())
-                                      .ToList();
-            var mergedPlan = new Download.Models.DownloadPlan(allAssets, plan.IsForcibly);
-
-            GeneralTracer.Info($"ClientStrategy: downloading {mergedPlan.Assets.Count} asset(s) ({plan.Assets.Count} primary + {plan.FallbackFulls.Count} fallback).");
-            var downloadReport = await ExecuteDownloadAsync(mergedPlan).ConfigureAwait(false);
-
-            if (downloadReport.FailedCount > 0)
+            var reportedRecords = new HashSet<int>();
+            foreach (var result in downloadReport.Results.Where(r => !r.Success))
             {
-                var reportedRecords = new HashSet<int>();
-                foreach (var result in downloadReport.Results.Where(r => !r.Success))
+                var error = result.Error ?? new InvalidOperationException(result.ErrorMessage ?? "Download failed.");
+                EventManager.Instance.Dispatch(this, new Download.MultiDownloadErrorEventArgs(error, result.Asset));
+                if (reportedRecords.Add(result.Asset.RecordId))
                 {
-                    var error = result.Error ?? new InvalidOperationException(result.ErrorMessage ?? "Download failed.");
-                    EventManager.Instance.Dispatch(this, new Download.MultiDownloadErrorEventArgs(error, result.Asset));
-                    if (reportedRecords.Add(result.Asset.RecordId))
+                    try
                     {
-                        try
-                        {
-                            await Reporter.ReportAsync(Download.Reporting.FailureReports.Create(
-                                result.Asset.RecordId, _reportType, result.FailureCategory)).ConfigureAwait(false);
-                        }
-                        catch (Exception reportError)
-                        {
-                            GeneralTracer.Warn($"Report download failure failed: {reportError.Message}");
-                        }
+                        await Reporter.ReportAsync(Download.Reporting.FailureReports.Create(
+                            result.Asset.RecordId, _reportType, result.FailureCategory)).ConfigureAwait(false);
+                    }
+                    catch (Exception reportError)
+                    {
+                        GeneralTracer.Warn($"Report download failure failed: {reportError.Message}");
                     }
                 }
-                _downloadFailuresReported = reportedRecords.Count > 0;
-                var failDetails = string.Join(", ",
-                    downloadReport.Results.Where(r => !r.Success)
-                        .Select(r => $"{r.Asset.Name}: {r.ErrorMessage}"));
-                GeneralTracer.Error($"ClientStrategy: {downloadReport.FailedCount} download(s) failed: {failDetails}");
-                // Single exception instance for both event dispatch and throw — no
-                // allocations, consistent correlation in logs and event subscribers.
-                var ex = new InvalidOperationException(
-                    $"{downloadReport.FailedCount} download(s) failed. Aborting apply phase.");
-                EventManager.Instance.Dispatch(this, new ExceptionEventArgs(ex, "Download failures detected."));
-                // Throw so CVP fallback can retry with chain packages.
-                throw ex;
             }
-
-            await SafeReportDownloadCompletedAsync(hooksCtx).ConfigureAwait(false);
-            await SafeOnDownloadCompletedAsync(hooksCtx, downloadReport).ConfigureAwait(false);
-
-            // Build VersionEntry list with AppType preserved from server response.
-            // Per-package format/encrypted password come from the server entry; the
-            // upgrade process re-resolves them when building its pipeline contexts.
-            var dVersions = plan.Assets.Select(a => new VersionEntry
-            {
-                RecordId = a.RecordId,
-                Name = a.Name,
-                Hash = a.SHA256,
-                Url = a.Url,
-                Version = a.Version,
-                Format = a.VersionContext is VersionEntry sourceEntry ? sourceEntry.Format : a.Format,
-                Password = a.VersionContext is VersionEntry passwordEntry ? passwordEntry.Password : a.Password,
-                IsPasswordPlaintext = !(a.VersionContext is VersionEntry) && a.IsPasswordPlaintext,
-                AppType = a.AppType ?? (int)AppType.Client,
-                PackageType = a.PackageType,
-                FallbackFullName = a.FallbackFullName,
-                FallbackFullUrl = a.FallbackFullUrl,
-                FallbackFullHash = a.FallbackFullHash,
-                FallbackFullVersion = a.FallbackFullVersion,
-                FallbackFullPassword = a.FallbackFullPassword,
-                FallbackFullFormat = a.FallbackFullFormat
-            }).ToList();
-
-            var uVersions = dVersions.Where(v => v.AppType == (int)AppType.Upgrade).ToList();
-            var cVersions = dVersions.Where(v => v.AppType == (int)AppType.Client).ToList();
-            GeneralTracer.Info(
-                $"ClientStrategy: Upgrade packages={uVersions.Count}, MainApp packages={cVersions.Count}");
-
-            // ── Dispatch by scenario ──
-            switch (sc)
-            {
-                case UpdateScenario.UpgradeOnly:
-                    await ApplyUpgradePackagesAsync(uVersions).ConfigureAwait(false);
-                    if (UpgradePackagesSucceeded())
-                    {
-                        await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
-                        await SafeReportUpdateAppliedAsync(hooksCtx, _upgradeRecordId).ConfigureAwait(false);
-                        GeneralTracer.Info("ClientStrategy: Upgrade-only update applied, client continues running.");
-                    }
-                    else
-                    {
-                        var failEx = new InvalidOperationException("Upgrade packages failed to apply.");
-                        await SafeOnUpdateErrorAsync(hooksCtx, failEx).ConfigureAwait(false);
-                        if (_osStrategy is not AbstractStrategy { HasReportedPackageFailures: true })
-                            await SafeReportUpdateFailedAsync(hooksCtx, failEx).ConfigureAwait(false);
-                        EventManager.Instance.Dispatch(this, new ExceptionEventArgs(failEx, failEx.Message));
-                        GeneralTracer.Error("ClientStrategy: Upgrade-only update failed, client continues running.");
-                    }
-                    break;
-
-                case UpdateScenario.MainOnly:
-                    if (cVersions.Count == 0)
-                    {
-                        GeneralTracer.Warn("ClientStrategy: MainOnly scenario produced no Client packages; skipping IPC and upgrade launch.");
-                        break;
-                    }
-                    await SendProcessIpcAsync(cVersions).ConfigureAwait(false);
-                    await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
-                    if (LaunchAfterPrepare)
-                    {
-                        await SafeOnBeforeStartAppAsync(hooksCtx).ConfigureAwait(false);
-                        await LaunchUpgradeProcessAsync().ConfigureAwait(false);
-                    }
-                    break;
-
-                case UpdateScenario.Both:
-                    await ApplyUpgradePackagesAsync(uVersions).ConfigureAwait(false);
-
-                    // If upgrade packages failed to apply, the upgrade process binary
-                    // may be in an inconsistent state. Do NOT proceed to send IPC or
-                    // launch the upgrade process — doing so would silently fail or
-                    // cause undefined behavior in the upgrade process.
-                    if (!UpgradePackagesSucceeded())
-                    {
-                        var failEx = new InvalidOperationException("Upgrade packages failed to apply.");
-                        await SafeOnUpdateErrorAsync(hooksCtx, failEx).ConfigureAwait(false);
-                        if (_osStrategy is not AbstractStrategy { HasReportedPackageFailures: true })
-                            await SafeReportUpdateFailedAsync(hooksCtx, failEx).ConfigureAwait(false);
-                        EventManager.Instance.Dispatch(this, new ExceptionEventArgs(failEx, failEx.Message));
-                        GeneralTracer.Error(
-                            "ClientStrategy: upgrade packages failed to apply, aborting MainApp update and upgrade launch.");
-                        break;
-                    }
-
-                    await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
-                    await SafeReportUpdateAppliedAsync(hooksCtx, _upgradeRecordId).ConfigureAwait(false);
-                    if (cVersions.Count == 0)
-                    {
-                        GeneralTracer.Warn("ClientStrategy: Both scenario produced no Client packages; skipping IPC and upgrade launch.");
-                        break;
-                    }
-                    await SendProcessIpcAsync(cVersions).ConfigureAwait(false);
-                    if (LaunchAfterPrepare)
-                    {
-                        await SafeOnBeforeStartAppAsync(hooksCtx).ConfigureAwait(false);
-                        await LaunchUpgradeProcessAsync().ConfigureAwait(false);
-                    }
-                    break;
-                case UpdateScenario.None:
-                default:
-                    throw new InvalidOperationException($"Unhandled update scenario: {sc}");
-            }
+            _downloadFailuresReported = reportedRecords.Count > 0;
+            var firstFailure = downloadReport.Results.FirstOrDefault(r => !r.Success);
+            var failDetails = string.Join(", ",
+                downloadReport.Results.Where(r => !r.Success)
+                    .Select(r => $"{r.Asset.Name}: {r.ErrorMessage}"));
+            GeneralTracer.Error($"ClientStrategy: {downloadReport.FailedCount} download(s) failed: {failDetails}");
+            var ex = new InvalidOperationException(
+                $"{downloadReport.FailedCount} download(s) failed. Aborting apply phase.");
+            EventManager.Instance.Dispatch(this, new ExceptionEventArgs(ex, "Download failures detected."));
+            CaptureDiagnosticFailure("Download", (int?)firstFailure?.FailureCategory, ex);
+            throw ex;
         }
 
-        await DownloadAndApplyAsync(downloadPlan, scenario).ConfigureAwait(false);
+        await SafeReportDownloadCompletedAsync(hooksCtx).ConfigureAwait(false);
+        await SafeOnDownloadCompletedAsync(hooksCtx, downloadReport).ConfigureAwait(false);
+
+        // Build VersionEntry list with AppType preserved from server response.
+        // Per-package format/encrypted password come from the server entry; the
+        // upgrade process re-resolves them when building its pipeline contexts.
+        var dVersions = downloadPlan.Assets.Select(a => new VersionEntry
+        {
+            RecordId = a.RecordId,
+            Name = a.Name,
+            Hash = a.SHA256,
+            Url = a.Url,
+            Version = a.Version,
+            Format = a.VersionContext is VersionEntry sourceEntry ? sourceEntry.Format : a.Format,
+            Password = a.VersionContext is VersionEntry passwordEntry ? passwordEntry.Password : a.Password,
+            IsPasswordPlaintext = !(a.VersionContext is VersionEntry) && a.IsPasswordPlaintext,
+            AppType = a.AppType ?? (int)AppType.Client,
+            PackageType = a.PackageType,
+            FallbackFullName = a.FallbackFullName,
+            FallbackFullUrl = a.FallbackFullUrl,
+            FallbackFullHash = a.FallbackFullHash,
+            FallbackFullVersion = a.FallbackFullVersion,
+            FallbackFullPassword = a.FallbackFullPassword,
+            FallbackFullFormat = a.FallbackFullFormat
+        }).ToList();
+
+        var uVersions = dVersions.Where(v => v.AppType == (int)AppType.Upgrade).ToList();
+        var cVersions = dVersions.Where(v => v.AppType == (int)AppType.Client).ToList();
+        GeneralTracer.Info(
+            $"ClientStrategy: Upgrade packages={uVersions.Count}, MainApp packages={cVersions.Count}");
+
+        if (scenario == UpdateScenario.UpgradeOnly)
+        {
+            // Updater-only update: applied in place, no restart needed. A backup still
+            // protects the updater files while they are being replaced.
+            if (_configInfo.BackupEnabled != false)
+            {
+                Backup();
+                StorageManager.CleanBackup(_configInfo.InstallPath, keepVersions: 3);
+            }
+            else
+            {
+                GeneralTracer.Info("ClientStrategy: backup skipped (BackupEnabled=false).");
+            }
+
+            await ApplyUpgradePackagesAsync(uVersions).ConfigureAwait(false);
+            if (UpgradePackagesSucceeded())
+            {
+                await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
+                await SafeReportUpdateAppliedAsync(hooksCtx, _upgradeRecordId).ConfigureAwait(false);
+                GeneralTracer.Info("ClientStrategy: Upgrade-only update applied, client continues running.");
+            }
+            else
+            {
+                var failEx = new InvalidOperationException("Upgrade packages failed to apply.");
+                CaptureDiagnosticFailure("Apply", (int)Download.Reporting.FailureCategory.Apply, failEx);
+                await SafeOnUpdateErrorAsync(hooksCtx, failEx).ConfigureAwait(false);
+                if (_osStrategy is not AbstractStrategy { HasReportedPackageFailures: true })
+                    await SafeReportUpdateFailedAsync(hooksCtx, failEx).ConfigureAwait(false);
+                EventManager.Instance.Dispatch(this, new ExceptionEventArgs(failEx, failEx.Message));
+                GeneralTracer.Error("ClientStrategy: Upgrade-only update failed, client continues running.");
+            }
+            return;
+        }
+
+        // ── MainOnly / Both: apply upgrade packages first, then stage the main app ──
+        if (cVersions.Count == 0)
+        {
+            GeneralTracer.Warn("ClientStrategy: scenario produced no Client packages; skipping IPC and install.");
+            return;
+        }
+
+        if (uVersions.Count > 0)
+        {
+            await ApplyUpgradePackagesAsync(uVersions).ConfigureAwait(false);
+
+            // If upgrade packages failed to apply, the upgrade process binary may be in
+            // an inconsistent state. Do NOT proceed to stage or install the main app —
+            // doing so would silently fail or cause undefined behavior in the updater.
+            if (!UpgradePackagesSucceeded())
+            {
+                var failEx = new InvalidOperationException("Upgrade packages failed to apply.");
+                CaptureDiagnosticFailure("Apply", (int)Download.Reporting.FailureCategory.Apply, failEx);
+                await SafeOnUpdateErrorAsync(hooksCtx, failEx).ConfigureAwait(false);
+                if (_osStrategy is not AbstractStrategy { HasReportedPackageFailures: true })
+                    await SafeReportUpdateFailedAsync(hooksCtx, failEx).ConfigureAwait(false);
+                EventManager.Instance.Dispatch(this, new ExceptionEventArgs(failEx, failEx.Message));
+                GeneralTracer.Error("ClientStrategy: upgrade packages failed to apply, aborting MainApp update.");
+                return;
+            }
+
+            await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
+            await SafeReportUpdateAppliedAsync(hooksCtx, _upgradeRecordId).ConfigureAwait(false);
+        }
+
+        if (useJournal && journal != null)
+        {
+            // Backup AFTER download & upgrade-apply: the snapshot captures the install
+            // directory with the upgraded updater, so a rollback only undoes the main
+            // application update and keeps the successfully applied updater update.
+            journal.ReserveSnapshot(_attemptId, _configInfo.BackupDirectory);
+            Backup();
+            journal.BindSnapshot(_attemptId, _configInfo.BackupDirectory);
+            StorageManager.CleanBackup(_configInfo.InstallPath, keepVersions: 3);
+            journal.MarkReady(_attemptId);
+        }
+
+        // Stage the main-app packages for the updater, then let the ready notification
+        // decide between an immediate install and installing at process exit.
+        await SendProcessIpcAsync(cVersions).ConfigureAwait(false);
+        if (uVersions.Count == 0)
+            await SafeOnAfterUpdateAsync(hooksCtx).ConfigureAwait(false);
+
+        if (useJournal && journal != null)
+        {
+            await RaiseReadyAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            // Journal disabled (BackupEnabled=false): legacy immediate-install behaviour.
+            await SafeOnBeforeStartAppAsync(hooksCtx).ConfigureAwait(false);
+            await LaunchUpgradeProcessAsync().ConfigureAwait(false);
+        }
     }
 
     #endregion
 
     #region Scenario actions
+
+    /// <summary>
+    /// Runs the pre-launch lifecycle hook and launches the upgrade process for an update
+    /// that is already staged and claimed in the journal. Used by the scheduler for
+    /// immediate installs.
+    /// </summary>
+    internal async Task LaunchPreparedUpdateAsync()
+    {
+        var hooksCtx = BuildUpdateContext();
+        await SafeOnBeforeStartAppAsync(hooksCtx).ConfigureAwait(false);
+        await LaunchUpgradeProcessAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Raises the ready notification: dispatches <see cref="UpdateReadyEventArgs"/> to
+    /// registered listeners (handlers may block, e.g. show a dialog) and then hands the
+    /// install decision to the scheduler. Without a scheduler (direct strategy use in
+    /// tests) the staged update simply stays ready.
+    /// </summary>
+    private async Task RaiseReadyAsync()
+    {
+        var args = new UpdateReadyEventArgs(
+            _configInfo!.LastVersion ?? string.Empty, _isForcibly, _configInfo.UpdateLogUrl);
+        EventManager.Instance.Dispatch(this, args);
+        if (_readyCallback != null)
+            await _readyCallback(args, _attemptId).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Marks the open journal attempt as failed and removes its artifacts. Called when the
+    /// workflow aborts after an attempt was created (download, verification or apply failure).
+    /// </summary>
+    private void AbandonAttempt()
+    {
+        if (_attemptId == Guid.Empty) return;
+        try
+        {
+            var journal = new DurableUpdateAttemptStore(_configInfo!.InstallPath);
+            var record = journal.GetAttempt(_attemptId);
+            journal.MarkFailed(_attemptId);
+            journal.CleanupAttemptArtifacts(record);
+        }
+        catch (Exception abandonEx)
+        {
+            GeneralTracer.Warn($"ClientStrategy: failed to abandon attempt {_attemptId:N}: {abandonEx.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Persists a diagnostic bundle for one failure, when the host enabled diagnostic
+    /// upload. Never throws — diagnostics must not affect the update flow.
+    /// </summary>
+    private void CaptureDiagnosticFailure(string phase, int? category, Exception? exception)
+    {
+        try
+        {
+            if (DiagnosticUploader == null) return;
+            DiagnosticUploader.Capture(new Diagnostics.DiagnosticFailureContext
+            {
+                Phase = phase,
+                Category = category,
+                RecordId = _mainRecordId != 0 ? _mainRecordId : (_upgradeRecordId != 0 ? _upgradeRecordId : null),
+                RecordType = _reportType,
+                AttemptId = _attemptId == Guid.Empty ? null : _attemptId.ToString("D"),
+                ClientVersion = _configInfo?.ClientVersion ?? string.Empty,
+                TargetVersion = _configInfo?.LastVersion ?? string.Empty,
+                ExceptionType = exception?.GetType().Name,
+                Message = exception?.Message,
+            });
+        }
+        catch (Exception captureEx)
+        {
+            GeneralTracer.Warn($"ClientStrategy: diagnostic capture failed: {captureEx.Message}");
+        }
+    }
 
     /// <summary>
     /// Applies upgrade (Upgrade) update packages in place. Delegates the actual patch application to the OS strategy.
@@ -877,7 +952,7 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     /// <para>1. Uses <c>ConfigurationMapper.MapToProcessContract</c> to map configuration information and version list into a <c>ProcessContract</c> object;</para>
     /// <para>2. Serializes the <c>ProcessContract</c> as a JSON string and stores it in <c>_configInfo.ProcessContract</c>;</para>
     /// <para>3. Sends the encrypted process information to the upgrade process via <c>EncryptedFileProcessContractProvider</c>.</para>
-    /// <para>After the upgrade process (Bowl) receives this information, it will perform the actual installation and replacement operations
+    /// <para>After the upgrade process receives this information, it will perform the actual installation and replacement operations
     /// based on the <c>ProcessContract</c>.</para>
     /// </remarks>
     private async Task SendProcessIpcAsync(List<VersionEntry> clientVersions)
@@ -897,12 +972,11 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     }
 
     /// <summary>
-    /// Launches the upgrade process (Bowl/Upgrade App), delegating to the OS strategy for platform-specific process startup.
+    /// Launches the upgrade process (Upgrade App), delegating to the OS strategy for platform-specific process startup.
     /// </summary>
     /// <remarks>
     /// <para>Configures the OS strategy launch parameters before starting:</para>
     /// <para>- <c>LaunchAppName</c>: Set to <c>_configInfo.UpdateAppName</c>, specifying the upgrade program file name to launch;</para>
-    /// <para>- <c>LaunchBowl</c>: Set to <c>false</c> to avoid recursively launching the Bowl process;</para>
     /// <para>- <c>UseUpdatePath</c>: Determined by whether <c>_configInfo.UpdatePath</c> is empty.</para>
     /// <para>After calling <see cref="StartAppAsync"/>, the upgrade process takes over the subsequent installation and replacement operations.</para>
     /// </remarks>
@@ -911,9 +985,7 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         if (_osStrategy is AbstractStrategy abs)
         {
             abs.LaunchAppName = _configInfo!.UpdateAppName;
-            abs.LaunchBowl = false;
             abs.UseUpdatePath = !string.IsNullOrWhiteSpace(_configInfo.UpdatePath);
-            abs.RequiredDurableUpdateAttemptId = _configInfo.DurableUpdateAttemptId;
         }
 
         GeneralTracer.Info(
@@ -923,23 +995,23 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
 
     /// <summary>
     /// Synchronously launches the upgrade process via the configured OS strategy
-    /// after running the pre-launch lifecycle hook. Designed for
-    /// <see cref="Silent.SilentPollOrchestrator"/> to call from
-    /// <see cref="AppDomain.ProcessExit"/>, where the process is already shutting
-    /// down and only path resolution + hook + process start are needed.
+    /// after running the pre-launch lifecycle hook. Designed for callers that
+    /// launch the upgrade process from <see cref="AppDomain.ProcessExit"/>, where
+    /// the process is already shutting down and only path resolution + hook + process start are needed.
     /// </summary>
     /// <remarks>
     /// Unlike <see cref="LaunchUpgradeProcessAsync"/>, this method does NOT call
     /// <see cref="AbstractStrategy.StartAppAsync"/> — it only resolves the path
     /// via the strategy's <see cref="AbstractStrategy.ResolveAppPath"/> and starts
-    /// the process, without the extra shutdown / Bowl / tracer-dispose work that
+    /// the process, without the extra shutdown / tracer-dispose work that
     /// is only appropriate when the current process is about to exit voluntarily.
     /// </remarks>
     internal void LaunchUpgradeProcessSync()
     {
         // Run the pre-launch lifecycle hook (e.g. UnixPermissionHooks for chmod +x).
-        // In the standard flow this runs inside ExecuteStandardWorkflowAsync; in
-        // silent mode it was deferred and must run now, before the process starts.
+        // In the standard flow this runs inside ExecuteStandardWorkflowAsync; in the
+        // deferred (install-on-exit) flow it was deferred and must run now, before
+        // the process starts.
         //
         // Use Task.Run to offload from the current SynchronizationContext and avoid
         // deadlock when called from AppDomain.ProcessExit (a synchronous event).
@@ -949,9 +1021,7 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         if (_osStrategy is AbstractStrategy abs)
         {
             abs.LaunchAppName = _configInfo!.UpdateAppName;
-            abs.LaunchBowl = false;
             abs.UseUpdatePath = !string.IsNullOrWhiteSpace(_configInfo.UpdatePath);
-            abs.RequiredDurableUpdateAttemptId = _configInfo.DurableUpdateAttemptId;
             abs.StartProcess(abs.LaunchAppName!, abs.UseUpdatePath);
             return;
         }
@@ -1011,17 +1081,6 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
             ));
     }
 
-    private void EnsureDurableAttemptSupported()
-    {
-        if (!_configInfo!.DurableUpdateAttemptId.HasValue) return;
-        if (_configInfo.DurableUpdateAttemptId == Guid.Empty)
-            throw new InvalidOperationException("DurableUpdateAttemptId must be non-empty.");
-        if (!string.IsNullOrWhiteSpace(_configInfo.Bowl))
-            throw new InvalidOperationException("Durable update attempts cannot run with a configured Bowl process.");
-        if (_customOsStrategy != null)
-            throw new InvalidOperationException("Durable update attempts require the built-in OS strategy; custom strategies are not verified.");
-    }
-
     /// <summary>
     /// Backs up the current installation directory to the specified backup directory for rollback on update failure.
     /// </summary>
@@ -1036,9 +1095,7 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         GeneralTracer.Info(
             $"ClientStrategy: backing up {_configInfo!.InstallPath} -> {_configInfo.BackupDirectory}");
         StorageManager.Backup(_configInfo.InstallPath, _configInfo.BackupDirectory,
-            _configInfo.Directories ?? BlackDefaults.DefaultDirectories,
-            createOnly: _configInfo.DurableUpdateAttemptId.HasValue,
-            rejectReparsePoints: _configInfo.DurableUpdateAttemptId.HasValue);
+            _configInfo.Directories ?? BlackDefaults.DefaultDirectories);
     }
 
     /// <summary>
@@ -1115,36 +1172,6 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         {
             GeneralTracer.Warn(
                 $"ClientStrategy: failed to write back UpgradeClientVersion: {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// Shuts down conflicting processes (Bowl upgrade process) by name to release file locks.
-    /// </summary>
-    /// <param name="processName">The name of the process to shut down (without extension). Skipped if null or whitespace.</param>
-    /// <remarks>
-    /// This method is called at the entry point of the update flow to ensure the upgrade process (Bowl) is not running,
-    /// preventing file locks from causing subsequent backup or replacement operations to fail.
-    /// The shutdown is performed gracefully via <c>GracefulExit.ShutdownAsync</c>.
-    /// If the specified process does not exist or an exception occurs during shutdown, this method logs a warning
-    /// but does not block the flow.
-    /// </remarks>
-    private async Task CallSmallBowlHomeAsync(string processName)
-    {
-        if (string.IsNullOrWhiteSpace(processName)) return;
-        try
-        {
-            var processes = Process.GetProcessesByName(processName);
-            if (processes.Length == 0) return;
-            foreach (var process in processes)
-            {
-                GeneralTracer.Info($"Shutting down process {process.ProcessName} (ID: {process.Id})");
-                await GracefulExit.ShutdownAsync(process).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Error("CallSmallBowlHomeAsync failed.", ex);
         }
     }
 
@@ -1326,12 +1353,6 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     /// <param name="ctx">The update context.</param>
     private async Task SafeReportUpdateAppliedAsync(Hooks.HookContext ctx, int recordId)
     {
-        if (_configInfo?.DurableUpdateAttemptId.HasValue == true)
-        {
-            GeneralTracer.Info("ClientStrategy: success report suppressed until application-owned readiness is confirmed.");
-            return;
-        }
-
         if (_reportType == 2 && recordId <= 0) return;
         try
         {

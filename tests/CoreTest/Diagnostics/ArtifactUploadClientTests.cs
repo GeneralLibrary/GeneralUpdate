@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Collections.Generic;
 using GeneralUpdate.Core.Diagnostics;
 
 namespace CoreTest.Diagnostics;
@@ -15,13 +16,13 @@ public class ArtifactUploadClientTests
     {
         var handler = new Handler(async request =>
         {
-            Assert.Equal("tenant-a", request.Headers.GetValues("X-Tenant-Id").Single());
+            Assert.Equal("tenant-a", request.Headers.GetValues("X-Tenant-Id").Single());  // via extraHeaders
             Assert.Equal("multipart/form-data", request.Content!.Headers.ContentType!.MediaType);
             Assert.True(request.Content.Headers.ContentLength < 20_971_520);
             var payload = await request.Content.ReadAsStringAsync();
             Assert.Contains("name=Guid", payload);
             Assert.Contains(Id, payload);
-            Assert.Contains("name=AppKey", payload);
+            Assert.Contains("name=AppKey", payload);   // via extraFormFields
             Assert.Contains("app-a", payload);
             Assert.Contains("name=file", payload);
             return Response(Success());
@@ -108,9 +109,35 @@ public class ArtifactUploadClientTests
         var handler = new Handler(_ => throw new Exception("Unexpected network request"));
         var client = Client(handler, maxZipBytes: 3);
         await Assert.ThrowsAsync<ArgumentException>(() => client.UploadAsync(Metadata(), Zip));
+        var unknown = Metadata();
+        unknown.Schema = 99;
+        await Assert.ThrowsAsync<ArgumentException>(() => Client(handler).UploadAsync(unknown, Zip));
+    }
+
+    [Fact]
+    public async Task UpdateSchema3_CarriesRecordAssociation()
+    {
+        var handler = new Handler(async request =>
+        {
+            var payload = await request.Content!.ReadAsStringAsync();
+            Assert.Contains("name=Kind", payload);
+            Assert.Contains("update", payload);
+            Assert.Contains("name=Schema", payload);
+            Assert.Contains("3", payload);
+            Assert.Contains("name=RecordId", payload);
+            Assert.Contains("303", payload);
+            Assert.Contains("name=RecordType", payload);
+            Assert.Contains("1", payload);
+            return Response(Success());
+        });
         var metadata = Metadata();
+        metadata.Kind = "update";
         metadata.Schema = 3;
-        await Assert.ThrowsAsync<ArgumentException>(() => Client(handler).UploadAsync(metadata, Zip));
+        metadata.RecordId = 303;
+        metadata.RecordType = 1;
+        var result = await Client(handler).UploadAsync(metadata, Zip);
+        Assert.False(result.Duplicate);
+        Assert.True(result.Parsed);
     }
 
     [Fact]
@@ -132,16 +159,17 @@ public class ArtifactUploadClientTests
     }
 
     [Fact]
-    public void RequiresHttpsAndExplicitIdentity()
+    public void RequiresHttpsEndpoint()
     {
         using var http = new HttpClient(new Handler(_ => Task.FromResult(Response(Success()))));
-        Assert.Throws<ArgumentException>(() => new ArtifactUploadClient(http, new Uri("http://example.test"), "tenant", "app"));
-        Assert.Throws<ArgumentException>(() => new ArtifactUploadClient(http, new Uri("https://example.test"), "", "app"));
-        Assert.Throws<ArgumentException>(() => new ArtifactUploadClient(http, new Uri("https://example.test"), "tenant", ""));
+        Assert.Throws<ArgumentException>(() => new ArtifactUploadClient(http, new Uri("http://example.test")));
     }
 
     private static ArtifactUploadClient Client(Handler handler, long maxZipBytes = 1024) =>
-        new(new HttpClient(handler), new Uri("https://example.test/Fault/UploadArtifact"), "tenant-a", "app-a", maxZipBytes);
+        new(new HttpClient(handler), new Uri("https://example.test/Fault/UploadArtifact"),
+            extraHeaders: new Dictionary<string, string> { ["X-Tenant-Id"] = "tenant-a" },
+            extraFormFields: new Dictionary<string, string> { ["AppKey"] = "app-a" },
+            maxZipBytes: maxZipBytes);
 
     private static ArtifactUploadMetadata Metadata() => new()
     {

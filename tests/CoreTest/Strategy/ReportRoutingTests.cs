@@ -50,7 +50,7 @@ public class ReportRoutingTests : IDisposable
         var ipc = new EncryptedFileProcessContractProvider(Path.Combine(_directory, "ipc"));
         var client = new ClientStrategy
         {
-            DownloadSource = source.Object, Reporter = reporter, LaunchAfterPrepare = false, ProcessContractProvider = ipc
+            DownloadSource = source.Object, Reporter = reporter, ProcessContractProvider = ipc
         };
         client.SetOrchestrator(orchestrator.Object);
         client.SetOsStrategy(platform);
@@ -108,7 +108,7 @@ public class ReportRoutingTests : IDisposable
         var ipc = new EncryptedFileProcessContractProvider(Path.Combine(_directory, "push-ipc"));
         var client = new ClientStrategy
         {
-            DownloadSource = source, Reporter = reporter, LaunchAfterPrepare = false, ProcessContractProvider = ipc
+            DownloadSource = source, Reporter = reporter, ProcessContractProvider = ipc
         };
         client.SetOrchestrator(orchestrator.Object);
         client.SetOsStrategy(new TestPlatform());

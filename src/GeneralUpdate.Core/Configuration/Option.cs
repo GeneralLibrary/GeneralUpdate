@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Text;
+using System.Collections.Generic;
 
 namespace GeneralUpdate.Core.Configuration
 {
@@ -123,13 +124,15 @@ namespace GeneralUpdate.Core.Configuration
 
         public static Option<bool?> PatchEnabled { get; } = ValueOf<bool?>("PATCH", true);
 
-        public static Option<bool?> BackupEnabled { get; } = ValueOf<bool?>("BACKUP", false);
-
-        public static Option<bool> Silent { get; } = ValueOf<bool>("ENABLESILENTUPDATE", false);
-
-        public static Option<int> SilentPollIntervalMinutes { get; } = ValueOf<int>("SILENTPOLLINTERVALMINUTES", 60);
+        public static Option<bool?> BackupEnabled { get; } = ValueOf<bool?>("BACKUP", true);
 
         public static Option<bool> LaunchClientAfterUpdate { get; } = ValueOf<bool>("LAUNCHCLIENTAFTERUPDATE", true);
+
+        public static Option<TimeSpan?> PollInterval { get; } = ValueOf<TimeSpan?>("POLLINTERVAL", null);
+
+        public static Option<TimeSpan> StartupHealthTimeout { get; } = ValueOf<TimeSpan>("STARTUPHEALTHTIMEOUT", TimeSpan.FromSeconds(120));
+
+        public static Option<bool> StartupVerificationEnabled { get; } = ValueOf<bool>("STARTUPVERIFICATIONENABLED", true);
 
         public static Option<int> MaxConcurrency { get; } = ValueOf<int>("MAXCONCURRENCY", 3);
 

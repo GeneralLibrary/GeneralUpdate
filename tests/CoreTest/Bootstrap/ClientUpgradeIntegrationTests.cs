@@ -399,7 +399,6 @@ namespace CoreTest.Bootstrap
                 ReportUrl = "https://api.example.com/reports",
                 Scheme = "Bearer",
                 Token = FixtureValues.JwtOnly,
-                Bowl = "Bowl.exe",
                 DriverDirectory = @"C:\drivers",
                 Files = new List<string> { "*.pdb" },
                 Formats = new List<string> { ".log" },
@@ -421,7 +420,6 @@ namespace CoreTest.Bootstrap
             Assert.Equal("https://api.example.com/reports", globalConfig.ReportUrl);
             Assert.Equal("Bearer", globalConfig.Scheme);
             Assert.Equal("jwt-token", globalConfig.Token);
-            Assert.Equal("Bowl.exe", globalConfig.Bowl);
             Assert.Equal(@"C:\drivers", globalConfig.DriverDirectory);
             Assert.NotNull(globalConfig.Files);
             Assert.Contains("*.pdb", globalConfig.Files);
@@ -522,7 +520,6 @@ namespace CoreTest.Bootstrap
                     ReportUrl = "https://telemetry.mycompany.com/report",
                     Scheme = "Bearer",
                     Token = FixtureValues.EyJwtSample,
-                    Bowl = "Bowl.exe",
                     DriverDirectory = @"C:\Program Files\MyProduct\drivers",
                     Files = new List<string> { "*.pdb", "*.config", "appsettings.Development.json" },
                     Formats = new List<string> { ".log", ".tmp", ".cache" },

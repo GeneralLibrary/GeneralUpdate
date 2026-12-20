@@ -91,7 +91,6 @@ namespace GeneralUpdate.Core.Configuration
             target.Formats = source.Formats;
             target.Directories = source.Directories;
             target.ReportUrl = source.ReportUrl;
-            target.Bowl = source.Bowl;
             target.Scheme = source.Scheme;
             target.Token = source.Token;
             target.AuthScheme = source.AuthScheme;
@@ -105,7 +104,13 @@ namespace GeneralUpdate.Core.Configuration
             target.ProductId = source.ProductId;
             target.CustomHeaders = source.CustomHeaders;
             target.MaxChainBeforeFallback = source.MaxChainBeforeFallback;
-            target.DurableUpdateAttemptId = source.DurableUpdateAttemptId;
+            target.DiagnosticUploadEnabled = source.DiagnosticUploadEnabled;
+            target.DiagnosticUploadUrl = source.DiagnosticUploadUrl;
+            target.DiagnosticUploadHeaders = source.DiagnosticUploadHeaders;
+            target.DiagnosticUploadFormFields = source.DiagnosticUploadFormFields;
+            target.DiagnosticEventLogWindow = source.DiagnosticEventLogWindow;
+            target.StateDirectory = source.StateDirectory;
+            target.PackageSignaturePublicKey = source.PackageSignaturePublicKey;
 
             return target;
         }
@@ -195,7 +200,6 @@ namespace GeneralUpdate.Core.Configuration
                 updateVersions: updateVersions,                  // 来自 API 响应
                 reportUrl: source.ReportUrl,
                 backupDirectory: source.BackupDirectory,         // 调用此方法前已计算好的值
-                bowl: source.Bowl,
                 scheme: source.Scheme,
                 token: source.Token,
                 authScheme: source.AuthScheme,
@@ -210,13 +214,11 @@ namespace GeneralUpdate.Core.Configuration
                 launchClient: source.LaunchClientAfterUpdate
             );
             processInfo.ReportType = reportType;
-            processInfo.DurableUpdateAttemptId = source.DurableUpdateAttemptId;
-            if (source.DurableUpdateAttemptId.HasValue)
-            {
-                processInfo.SnapshotManifestHash = source.SnapshotManifestHash;
-                processInfo.AttemptJournalDirectory = DurableUpdateAttemptStore.GetDirectory(source.InstallPath);
-                processInfo.DisableLegacyRollback = true;
-            }
+            processInfo.DiagnosticUploadUrl = source.DiagnosticUploadEnabled ? source.DiagnosticUploadUrl : null;
+            processInfo.DiagnosticUploadHeaders = source.DiagnosticUploadEnabled ? source.DiagnosticUploadHeaders : null;
+            processInfo.DiagnosticUploadFormFields = source.DiagnosticUploadEnabled ? source.DiagnosticUploadFormFields : null;
+            processInfo.DiagnosticEventLogWindowSeconds = (int)source.DiagnosticEventLogWindow.TotalSeconds;
+            processInfo.StateDirectory = source.StateDirectory;
             return processInfo;
         }
     }

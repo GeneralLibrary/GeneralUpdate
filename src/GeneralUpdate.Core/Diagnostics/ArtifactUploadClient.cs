@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
@@ -7,13 +8,19 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using GeneralUpdate.Core.Network;
 
 namespace GeneralUpdate.Core.Diagnostics;
 
-/// <summary>Uploads an already prepared, immutable diagnostic ZIP to GeneralSpace.</summary>
+/// <summary>Uploads an already prepared, immutable diagnostic ZIP to a diagnostic endpoint.</summary>
 /// <remarks>
-/// This transport does not scan or delete Bowl's outbox. Callers must acquire a
+/// This transport sends host-supplied immutable snapshots. Callers must acquire a
 /// coordinated snapshot and retain the same ZIP bytes for every retry.
+/// Server-identity semantics stay host-side: the client accepts generic extra headers
+/// and extra form fields and never interprets their keys. Requests also flow through
+/// the global <see cref="HttpClientProvider.ApplyAuthAsync"/> pipeline (auth provider
+/// plus <see cref="HttpClientProvider.ExtraHeaders"/>, the same extension points the
+/// status reporter uses).
 /// </remarks>
 public sealed class ArtifactUploadClient
 {
@@ -21,15 +28,19 @@ public sealed class ArtifactUploadClient
     private const int ResponseLimit = 64 * 1024;
     private readonly HttpClient _client;
     private readonly Uri _endpoint;
-    private readonly string _tenantId;
-    private readonly string _appKey;
+    private readonly IReadOnlyDictionary<string, string>? _extraHeaders;
+    private readonly IReadOnlyDictionary<string, string>? _extraFormFields;
     private readonly long _maxZipBytes;
 
     /// <summary>
     /// Creates an opt-in transport. The host owns the HTTP client, including its
-    /// authentication, redirect and TLS policies, and supplies tenant and app identity.
+    /// redirect and TLS policies, and supplies any server-identity headers and form
+    /// fields itself (e.g. a tenant header or an AppKey form field). The dictionaries
+    /// are copied at construction; their keys are never interpreted by this library.
     /// </summary>
-    public ArtifactUploadClient(HttpClient client, Uri endpoint, string tenantId, string appKey,
+    public ArtifactUploadClient(HttpClient client, Uri endpoint,
+        IReadOnlyDictionary<string, string>? extraHeaders = null,
+        IReadOnlyDictionary<string, string>? extraFormFields = null,
         long maxZipBytes = 19 * 1024 * 1024)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
@@ -37,8 +48,8 @@ public sealed class ArtifactUploadClient
         if (!endpoint.IsAbsoluteUri || endpoint.Scheme != Uri.UriSchemeHttps ||
             !string.IsNullOrEmpty(endpoint.UserInfo) || !string.IsNullOrEmpty(endpoint.Fragment))
             throw new ArgumentException("The artifact endpoint must be an absolute HTTPS URI without credentials or a fragment.", nameof(endpoint));
-        _tenantId = RequireText(tenantId, nameof(tenantId));
-        _appKey = RequireText(appKey, nameof(appKey));
+        _extraHeaders = extraHeaders is { Count: > 0 } ? ToSnapshot(extraHeaders) : null;
+        _extraFormFields = extraFormFields is { Count: > 0 } ? ToSnapshot(extraFormFields) : null;
         if (maxZipBytes <= 0 || maxZipBytes > RequestLimit)
             throw new ArgumentOutOfRangeException(nameof(maxZipBytes));
         _maxZipBytes = maxZipBytes;
@@ -62,8 +73,12 @@ public sealed class ArtifactUploadClient
         var kind = artifact.Kind;
         var schema = artifact.Schema;
         if (!Guid.TryParseExact(guid, "D", out _) ||
-            !string.Equals(kind, "crash", StringComparison.Ordinal) || schema != 2)
-            throw new ArgumentException("Only schema 2 crash artifacts with a canonical GUID are supported.", nameof(artifact));
+            !(string.Equals(kind, "crash", StringComparison.Ordinal) ||
+              string.Equals(kind, "update", StringComparison.Ordinal) ||
+              string.Equals(kind, "selfcheck", StringComparison.Ordinal)) ||
+            (schema != 2 && schema != 3))
+            throw new ArgumentException(
+                "Only crash/update/selfcheck artifacts with schema 2 or 3 and a canonical GUID are supported.", nameof(artifact));
 
         var version = RequireText(artifact.Version, nameof(artifact.Version));
         var target = RequireText(artifact.TargetName, nameof(artifact.TargetName));
@@ -72,22 +87,25 @@ public sealed class ArtifactUploadClient
         using (var sha256 = SHA256.Create())
             hash = BitConverter.ToString(sha256.ComputeHash(snapshot)).Replace("-", "").ToLowerInvariant();
         using var request = new HttpRequestMessage(HttpMethod.Post, _endpoint);
-        request.Headers.Add("X-Tenant-Id", _tenantId);
         using var form = new MultipartFormDataContent();
         request.Content = form;
-        form.Add(new StringContent(guid), "Guid");
-        form.Add(new StringContent(kind), "Kind");
-        form.Add(new StringContent(schema.ToString(CultureInfo.InvariantCulture)), "Schema");
-        form.Add(new StringContent(_appKey), "AppKey");
-        form.Add(new StringContent(version), "Version");
-        form.Add(new StringContent(target), "TargetName");
+        AddFormFields(form, artifact, version, target);
         var file = new ByteArrayContent(snapshot);
         file.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
         form.Add(file, "file", guid + ".zip");
 
+        // Global auth provider + custom headers first (same extension points the status
+        // reporter uses), then the client-scoped diagnostic headers.
+        await HttpClientProvider.ApplyAuthAsync(request, cancellationToken).ConfigureAwait(false);
+        if (_extraHeaders != null)
+        {
+            foreach (var header in _extraHeaders)
+                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
         var requestLength = form.Headers.ContentLength;
         if (!requestLength.HasValue || requestLength.Value > RequestLimit)
-            throw new InvalidOperationException("The multipart request exceeds the GeneralSpace transport limit.");
+            throw new InvalidOperationException("The multipart request exceeds the transport limit.");
 
         using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
@@ -116,26 +134,55 @@ public sealed class ArtifactUploadClient
             (duplicate.ValueKind != JsonValueKind.True && duplicate.ValueKind != JsonValueKind.False) ||
             !body.TryGetProperty("parsed", out var parsed) ||
             (parsed.ValueKind != JsonValueKind.True && parsed.ValueKind != JsonValueKind.False))
-            throw new InvalidDataException("GeneralSpace did not confirm the artifact upload.");
+            throw new InvalidDataException("The diagnostic endpoint did not confirm the artifact upload.");
 
         var hashVerified = false;
         if (body.TryGetProperty("contentSha256", out var returnedHash))
         {
             if (returnedHash.ValueKind != JsonValueKind.String ||
                 !string.Equals(returnedHash.GetString(), hash, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("GeneralSpace returned a different artifact content hash.");
+                throw new InvalidDataException("The diagnostic endpoint returned a different artifact content hash.");
             hashVerified = true;
         }
         else
         {
-            // Older GeneralSpace builds do not echo contentSha256. The upload itself was
-            // accepted (code 200 + isSuccess + artifactId match), so treat it as received —
-            // otherwise the case would be re-uploaded forever.
-            GeneralTracer.Warn("ArtifactUploadClient: server accepted the artifact but did not return contentSha256 (legacy server); accepting without hash confirmation.");
+            // Older servers do not echo contentSha256. The upload itself was accepted
+            // (code 200 + isSuccess + artifactId match), so treat it as received —
+            // otherwise the bundle would be re-uploaded forever.
+            GeneralTracer.Warn("ArtifactUploadClient: server accepted the artifact but did not return contentSha256; accepting without hash confirmation.");
             hashVerified = true;
         }
 
         return new ArtifactUploadResult(duplicate.GetBoolean(), parsed.GetBoolean(), hashVerified);
+    }
+
+    private void AddFormFields(MultipartFormDataContent form, ArtifactUploadMetadata artifact, string version, string target)
+    {
+        form.Add(new StringContent(artifact.Guid), "Guid");
+        form.Add(new StringContent(artifact.Kind), "Kind");
+        form.Add(new StringContent(artifact.Schema.ToString(CultureInfo.InvariantCulture)), "Schema");
+        form.Add(new StringContent(version), "Version");
+        form.Add(new StringContent(target), "TargetName");
+        if (!string.IsNullOrWhiteSpace(artifact.ProductId))
+            form.Add(new StringContent(artifact.ProductId), "ProductId");
+        if (artifact.Platform.HasValue)
+            form.Add(new StringContent(artifact.Platform.Value.ToString(CultureInfo.InvariantCulture)), "Platform");
+        if (artifact.RecordId.HasValue)
+            form.Add(new StringContent(artifact.RecordId.Value.ToString(CultureInfo.InvariantCulture)), "RecordId");
+        if (artifact.RecordType.HasValue)
+            form.Add(new StringContent(artifact.RecordType.Value.ToString(CultureInfo.InvariantCulture)), "RecordType");
+        if (_extraFormFields != null)
+        {
+            foreach (var field in _extraFormFields)
+                form.Add(new StringContent(field.Value), field.Key);
+        }
+    }
+
+    private static Dictionary<string, string> ToSnapshot(IReadOnlyDictionary<string, string> source)
+    {
+        var copy = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in source) copy[pair.Key] = pair.Value;
+        return copy;
     }
 
     private static string RequireText(string? value, string name)
@@ -147,14 +194,32 @@ public sealed class ArtifactUploadClient
     }
 }
 
-/// <summary>Metadata for a schema 2 crash snapshot; identity is configured separately.</summary>
+/// <summary>Metadata for a diagnostic snapshot; identity is configured separately.</summary>
 public sealed class ArtifactUploadMetadata
 {
     public string Guid { get; set; } = string.Empty;
+
+    /// <summary>crash, update or selfcheck.</summary>
     public string Kind { get; set; } = string.Empty;
+
+    /// <summary>Client contract version: 2 (Bowl crash outbox) or 3 (unified diagnostic bundle).</summary>
     public int Schema { get; set; }
+
     public string Version { get; set; } = string.Empty;
+
     public string TargetName { get; set; } = string.Empty;
+
+    /// <summary>Optional product identity, echoed by the server for filtering.</summary>
+    public string? ProductId { get; set; }
+
+    /// <summary>Optional platform code, echoed by the server for filtering.</summary>
+    public int? Platform { get; set; }
+
+    /// <summary>Optional update-record association; stored when the server can match the record identity.</summary>
+    public int? RecordId { get; set; }
+
+    /// <summary>Record type for <see cref="RecordId"/>: 1 = polled upgrade, 2 = push.</summary>
+    public int? RecordType { get; set; }
 }
 
 /// <summary>The server's acknowledgment; it does not authorize source deletion.</summary>

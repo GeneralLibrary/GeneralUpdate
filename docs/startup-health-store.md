@@ -24,7 +24,7 @@ monitor processes by itself, send reports, select or restore backups, change man
 versions, or claim rollback ownership. In particular, a running process is not
 proof of health. Existing update and reporting behavior remains unchanged.
 Integrating it requires an agreed cross-process contract, a single rollback
-owner shared with Bowl, exact backup identity, durable and idempotent recovery
+owner, exact backup identity, durable and idempotent recovery
 of interrupted rollback, and lifecycle/reporting changes across the hosts.
 
 ## Explicit process integration
@@ -68,15 +68,13 @@ authentication credential. Only trusted processes with access to the protected
 state directory may participate. Callers must also ensure unrelated child
 processes do not inherit and use these variables.
 
-This adapter is **not wired into** the existing GeneralUpdate updater,
-Bowl.Host v1, or server reports. Bowl.Host v1's `filesOnly` and `processAlive`
-verification do not consume this readiness signal. The current updater can
-report `Success` before application launch; it must not be interpreted by a
-server as business health. Do not combine this adapter with automatic rollback
-or claim an end-to-end health guarantee until the host protocol, reporting
-semantics, a single rollback owner, exact snapshot identity, process fencing,
-and idempotent restart recovery are coordinated. Existing behavior remains
-unchanged when this adapter is not explicitly used.
+This adapter is **not wired into** the existing GeneralUpdate updater or server
+reports. The update flow's own verification phase (`UpdateAttemptPhase.Verifying`)
+uses the attempt journal, not this adapter. Do not combine this adapter with
+automatic rollback or claim an end-to-end health guarantee until the host
+protocol, reporting semantics, a single rollback owner, exact snapshot identity,
+process fencing, and idempotent restart recovery are coordinated. Existing
+behavior remains unchanged when this adapter is not explicitly used.
 
 ## Durable handoff (opt-in)
 
@@ -114,16 +112,11 @@ child lifetime and any recovery policy. It must not pass the health variables
 to unrelated descendants.
 
 This layer is not enabled by configuration and is not connected to the existing
-updater or Bowl. It does not record an exact backup, own rollback, publish a
+updater flow. It does not record an exact backup, own rollback, publish a
 server result, or make the updater's file-application `Success` a health
 confirmation. In the existing core path, `ClientStrategy` creates the backup
-and sends its path in the process contract; the executing `AbstractStrategy`
-attempts restoration on an apply failure only when no earlier version in that
-batch succeeded, and can fall back to the latest backup. Separately, the legacy
-`BowlBootstrap` can restore on a captured crash in Upgrade mode when
-`AutoRestore` is enabled. Thus there is no verified single rollback owner
-across all these paths. This handoff adds no restore path; connecting it to a
-deployment must first establish one owner, exact snapshot identity, fencing,
-and crash-safe idempotent restoration and reporting. Bowl.Host v1's
-`filesOnly`/`processAlive` checks are not business readiness and have not been
-integrated or validated with this handoff.
+and binds it in the attempt journal; the updater's verification phase owns
+snapshot restoration on verification failure. This handoff adds no restore
+path; connecting it to a deployment must first establish one owner, exact
+snapshot identity, fencing, and crash-safe idempotent restoration and
+reporting.

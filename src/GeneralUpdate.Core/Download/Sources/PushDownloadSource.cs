@@ -67,7 +67,8 @@ public sealed class PushDownloadSource : IDownloadSource
             RecordId: packet.RecordId ?? 0,
             AppType: packet.AppType,
             Format: packet.Format,
-            Password: packet.Password);
+            Password: packet.Password,
+            Signature: packet.Signature);
     }
 
     public Task<DownloadSourceResult> ListAsync(CancellationToken token = default)

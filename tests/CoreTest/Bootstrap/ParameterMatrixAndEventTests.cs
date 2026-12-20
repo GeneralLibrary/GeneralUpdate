@@ -308,7 +308,6 @@ namespace CoreTest.Bootstrap
             Assert.NotNull(Option.DownloadTimeout);
             Assert.NotNull(Option.PatchEnabled);
             Assert.NotNull(Option.BackupEnabled);
-            Assert.NotNull(Option.Silent);
         }
 
         #endregion
@@ -512,7 +511,6 @@ namespace CoreTest.Bootstrap
                 ReportUrl = "https://telemetry.mycompany.com/api/v1/reports",
                 Scheme = "HMAC",
                 Token = FixtureValues.HmacSecretKey,
-                Bowl = "Bowl.exe",
                 DriverDirectory = @"C:\Program Files\EnterpriseApp\drivers",
                 Files = new List<string> { "*.pdb", "*.config", "*.Development.json" },
                 Formats = new List<string> { ".log", ".tmp", ".cache", ".etl" },

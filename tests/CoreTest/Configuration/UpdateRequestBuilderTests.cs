@@ -4,21 +4,6 @@ namespace CoreTest.Configuration;
 
 public class UpdateRequestBuilderTests
 {
-    [Fact]
-    public void SetDurableUpdateAttemptId_IsOptInAndPreservedByBuild()
-    {
-        var id = Guid.NewGuid();
-        var request = new UpdateRequestBuilder()
-            .SetUpdateUrl("https://api.example.com")
-            .SetAppSecretKey("test-key")
-            .SetDurableUpdateAttemptId(id)
-            .Build();
-
-        Assert.Equal(id, request.DurableUpdateAttemptId);
-        Assert.Throws<ArgumentException>(() => new UpdateRequestBuilder().SetDurableUpdateAttemptId(Guid.Empty));
-        Assert.Null(new UpdateRequest().DurableUpdateAttemptId);
-    }
-
     #region SetXxx — Null/Empty Validation
 
     [Theory]
@@ -141,15 +126,7 @@ public class UpdateRequestBuilderTests
 
     #endregion
 
-    #region Null-Allowed Setters (Bowl, DriverDirectory, BlackFile collections)
-
-    [Fact]
-    public void SetBowl_Null_Allowed()
-    {
-        var builder = new UpdateRequestBuilder();
-        var result = builder.SetBowl(null);
-        Assert.Same(builder, result);
-    }
+    #region Null-Allowed Setters (DriverDirectory, BlackFile collections)
 
     [Fact]
     public void SetDriverDirectory_Null_Allowed()
@@ -286,14 +263,12 @@ public class UpdateRequestBuilderTests
             .SetUpdateLogUrl("https://api.example.com/log")
             .SetProductId("product-001")
             .SetUpgradeClientVersion("2.0.0")
-            .SetBowl("BowlApp")
             .SetDriverDirectory("C:\\drivers")
             .Build();
 
         Assert.Equal("https://api.example.com/log", config.UpdateLogUrl);
         Assert.Equal("product-001", config.ProductId);
         Assert.Equal("2.0.0", config.UpgradeClientVersion);
-        Assert.Equal("BowlApp", config.Bowl);
         Assert.Equal("C:\\drivers", config.DriverDirectory);
     }
 

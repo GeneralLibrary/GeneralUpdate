@@ -74,9 +74,6 @@ namespace GeneralUpdate.Core.Strategy
         ///   <item>Start the main application using <c>Process.Start</c>.</item>
         ///   <item>Call <c>GracefulExit.CurrentProcessAsync()</c> to gracefully terminate the updater process.</item>
         /// </list>
-        /// <para>
-        /// For the Windows strategy, if a <c>Bowl</c> helper process is configured, it will also be started.
-        /// </para>
         /// </remarks>
         Task StartAppAsync();
 

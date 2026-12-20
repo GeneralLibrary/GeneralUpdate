@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <LangVersion>default</LangVersion>
         <Nullable>enable</Nullable>
@@ -9,7 +9,7 @@
         <PackageProjectUrl>https://github.com/GeneralLibrary/GeneralUpdate</PackageProjectUrl>
         <RepositoryUrl>https://github.com/GeneralLibrary/GeneralUpdate</RepositoryUrl>
         <PackageIcon>GeneralUpdate.png</PackageIcon>
-        <PackageTags>upgrade,update,auto-update,client,bootstrap,pipeline,download,oss,silent,hooks</PackageTags>
+        <PackageTags>upgrade,update,auto-update,client,bootstrap,pipeline,download,oss,hooks</PackageTags>
         <PackageReleaseNotes>11.0.0: BREAKING — compression pipeline rebuilt on GeneralZip 1.0.0 (zip/7z/rar/tar/tar.gz/tar.bz2/gz/bz2/xz/zst/lz4/br/cpio/iso/cab); ICompressionStrategy now carries an optional password; per-version format from the server response drives download naming and extraction; encrypted-package password support (AES-256-GCM password delivered by the version API, decrypted on net8.0+); OSS and push flows honor the package format. Also adds net9.0/net11.0 targets.</PackageReleaseNotes>
         <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
         <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -56,10 +56,15 @@
         <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
     </ItemGroup>
 
+    <!-- Windows event-log collection for diagnostic bundles — modern TFMs only -->
+    <ItemGroup Condition="'$(TargetFramework)' != 'netstandard2.0'">
+        <PackageReference Include="System.Diagnostics.EventLog" Version="10.0.0" />
+    </ItemGroup>
+
     <ItemGroup>
         <!-- IsExternalInit is built-in for net8.0+ (C# 9 records) -->
         <Compile Remove="Configuration\IsExternalInit.cs" Condition="'$(TargetFramework)' != 'netstandard2.0'" />
-
+        <Compile Remove="Diagnostics\EventLogCollector.cs" Condition="'$(TargetFramework)' == 'netstandard2.0'" />
     </ItemGroup>
 
     <ItemGroup>

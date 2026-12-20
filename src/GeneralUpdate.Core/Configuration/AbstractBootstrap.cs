@@ -177,6 +177,19 @@ namespace GeneralUpdate.Core.Configuration
         }
 
         /// <summary>
+        /// Registers startup self-check hooks for the updated application. When registered,
+        /// their result decides commit versus rollback after an update; without them the
+        /// update is confirmed automatically once the application survives a short grace
+        /// period, or when the host calls <c>ConfirmHealthy()</c> explicitly.
+        /// </summary>
+        public TBootstrap StartupHealthHooks<T>() where T : Hooks.IStartupHealthHooks, new()
+        {
+            _extensions[typeof(Hooks.IStartupHealthHooks)] = typeof(T);
+            _extensionFactories[typeof(Hooks.IStartupHealthHooks)] = () => new T();
+            return (TBootstrap)this;
+        }
+
+        /// <summary>
         /// Registers an SSL validation policy implementation for customising HTTPS certificate
         /// validation behaviour.
         /// </summary>

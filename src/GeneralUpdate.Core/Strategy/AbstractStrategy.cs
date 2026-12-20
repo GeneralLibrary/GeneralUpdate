@@ -10,7 +10,6 @@ using GeneralUpdate.Core.Event;
 using GeneralUpdate.Core.Pipeline;
 using GeneralUpdate.Core.Configuration;
 using GeneralUpdate.Core.Utilities;
-using GeneralUpdate.Core.StartupHealth;
 using GeneralZip;
 
 using GeneralUpdate.Core.Hooks;
@@ -93,14 +92,6 @@ namespace GeneralUpdate.Core.Strategy
         /// before calling <see cref="StartAppAsync"/>.
         /// </summary>
         public string? LaunchAppName { get; set; }
-
-        /// <summary>
-        /// Gets or sets whether to also launch the Bowl helper process. Only valid on the Windows platform.
-        /// Set by the upper-level strategy before calling <see cref="StartAppAsync"/>.
-        /// </summary>
-        public bool LaunchBowl { get; set; }
-
-        protected internal Guid? RequiredDurableUpdateAttemptId { get; set; }
 
         /// <summary>
         /// Gets or sets whether to prefer using the update path. When <c>true</c>, <see cref="StartAppAsync"/>
@@ -347,8 +338,6 @@ namespace GeneralUpdate.Core.Strategy
                     var report = recordStatuses[recordId];
                     if (report.Status == ReportType.Failure)
                         HasReportedPackageFailures = true;
-                    if (report.Status == ReportType.Success && _configinfo.DurableUpdateAttemptId.HasValue)
-                        continue;
                     // Push records are created lazily on the server; a missing record id cannot be routed.
                     if (_configinfo.ReportType == 2 && recordId <= 0)
                         continue;
@@ -590,7 +579,7 @@ namespace GeneralUpdate.Core.Strategy
         /// <summary>
         /// Resolves and starts the target executable using the strategy's platform-specific
         /// path resolution logic. Does not perform any additional work (no hooks, no shutdown).
-        /// For use by callers that only need process launch, e.g. <see cref="Silent.SilentPollOrchestrator"/>.
+        /// For use by callers that only need process launch, e.g. deferred (install-on-exit) flows.
         /// </summary>
         /// <param name="appName">The name of the executable to launch.</param>
         /// <param name="preferUpdatePath">When <c>true</c>, checks <c>UpdatePath</c> first.</param>
@@ -610,19 +599,25 @@ namespace GeneralUpdate.Core.Strategy
         protected Process? StartProcess(ProcessStartInfo startInfo)
         {
             if (startInfo == null) throw new ArgumentNullException(nameof(startInfo));
-            var inheritedAttemptMarker = Environment.GetEnvironmentVariable(
-                DurableUpdateAttemptStore.RequiredAttemptIdEnvironmentVariable);
-            if (!RequiredDurableUpdateAttemptId.HasValue && string.IsNullOrEmpty(inheritedAttemptMarker))
-                return Process.Start(startInfo.FileName);
-
-            startInfo.UseShellExecute = false;
-            startInfo.EnvironmentVariables.Remove(DurableUpdateAttemptStore.RequiredAttemptIdEnvironmentVariable);
-            if (RequiredDurableUpdateAttemptId.HasValue)
-            {
-                startInfo.EnvironmentVariables[DurableUpdateAttemptStore.RequiredAttemptIdEnvironmentVariable] =
-                    RequiredDurableUpdateAttemptId.Value.ToString("D");
-            }
             return Process.Start(startInfo);
+        }
+
+        /// <summary>
+        /// Resolves and starts the target executable, returning the child process handle so
+        /// the caller can observe it (guardian mode). Throws when the executable cannot be
+        /// resolved or started.
+        /// </summary>
+        internal Process? LaunchCaptured(string appName, bool preferUpdatePath = false)
+        {
+            var appPath = ResolveAppPath(appName, preferUpdatePath);
+            if (string.IsNullOrEmpty(appPath))
+                throw new FileNotFoundException($"Can't find the app {appName}!");
+            GeneralTracer.Info($"AbstractStrategy.LaunchCaptured: launching {appPath}");
+            var process = StartProcess(new ProcessStartInfo(appPath) { UseShellExecute = false });
+            if (process == null)
+                throw new InvalidOperationException($"Failed to start process: {appPath}");
+            GeneralTracer.Info($"AbstractStrategy.LaunchCaptured: process started (PID: {process.Id}).");
+            return process;
         }
 
         /// <summary>
@@ -677,12 +672,6 @@ namespace GeneralUpdate.Core.Strategy
         /// </summary>
         private bool TryRollback(int recordId)
         {
-            if (_configinfo.DisableLegacyRollback)
-            {
-                GeneralTracer.Warn("AbstractStrategy.TryRollback: skipped because this durable attempt suppresses legacy automatic rollback.");
-                return true;
-            }
-
             try
             {
                 var backupDir = _configinfo.BackupDirectory;

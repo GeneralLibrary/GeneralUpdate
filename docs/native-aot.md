@@ -22,10 +22,8 @@ ordinary build or `IsAotCompatible` setting alone is not proof of AOT support.
 
 The smoke test covers only the paths listed above, not every Core API or
 dependency. In particular SignalR push connections, complete download and
-upgrade orchestration, the separately maintained
-[Bowl](https://github.com/GeneralLibrary/Bowl) monitoring, diagnostics and
-rollback, and third-party extensions or host-provided JSON types are not
-validated. Callers of `StorageManager` must supply suitable `JsonTypeInfo`;
+upgrade orchestration, and third-party extensions or host-provided JSON types
+are not validated. Callers of `StorageManager` must supply suitable `JsonTypeInfo`;
 arbitrary application types require their own AOT-compatible metadata. The
 Differential dependency currently targets netstandard2.0, so its compatibility
 cannot be inferred from Core's analyzer settings. Native publish warnings must
