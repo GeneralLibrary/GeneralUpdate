@@ -77,6 +77,45 @@ public class DiagnosticBundleBuilderTests : IDisposable
         Assert.True(File.Exists(Path.Combine(diagnostics, second.Guid + ".zip")));
     }
 
+    [Fact]
+    public void SanitizeTrace_redacts_query_and_fragment_but_keeps_host_and_path()
+    {
+        const string signed = "https://bucket.example.com/app.zip?X-Amz-Signature=secret&Expires=1";
+        const string fragment = "https://ops.example.com/status#token=secret";
+        const string plain = "https://ops.example.com/health";
+        var sanitized = DiagnosticBundleBuilder.SanitizeTrace($"{signed} {fragment} {plain}");
+
+        Assert.DoesNotContain("secret", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("https://bucket.example.com/app.zip?REDACTED", sanitized);
+        Assert.Contains("https://ops.example.com/status?REDACTED", sanitized);
+        Assert.Contains(plain, sanitized);
+    }
+
+    [Fact]
+    public void BuildBundle_redacts_signed_urls_from_failure_messages()
+    {
+        var diagnostics = UpdateStateDirectory.DiagnosticsDirectory(UpdateStateDirectory.ForInstall(_root));
+        const string secret = "Signature=tokENSECRET123&Expires=9999999999";
+        var failure = new DiagnosticFailureContext
+        {
+            Phase = "Download",
+            ClientVersion = "1.0.0",
+            Message = $"Server responded 416 RequestedRangeNotSatisfiable for 'https://bucket.example.com/app.zip?{secret}'.",
+        };
+
+        var metadata = DiagnosticBundleBuilder.BuildBundle(
+            diagnostics, "MyApp", "2.0.0", platform: 0, failure, TimeSpan.FromHours(24));
+
+        using var stream = new FileStream(Path.Combine(diagnostics, metadata.Guid + ".zip"), FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+        var failureJson = ReadEntry(archive, "failure.json");
+        var manifest = ReadEntry(archive, "manifest.json");
+        Assert.DoesNotContain(secret, failureJson);
+        Assert.DoesNotContain(secret, manifest);
+        Assert.Contains("https://bucket.example.com/app.zip?REDACTED", failureJson);
+        Assert.Contains("https://bucket.example.com/app.zip?REDACTED", manifest);
+    }
+
     private static string ReadEntry(ZipArchive archive, string name)
     {
         var entry = archive.GetEntry(name) ?? throw new InvalidOperationException($"Missing entry {name}");

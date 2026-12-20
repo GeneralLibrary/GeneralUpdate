@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace GeneralUpdate.Core.FileSystem;
@@ -206,31 +207,45 @@ namespace GeneralUpdate.Core.FileSystem;
         /// </remarks>
         public void Compare(FileNode node, FileNode node0, ref List<FileNode> nodes)
         {
-            if (node != null && node.Left != null)
+            // Pair by relative path, not by BST insertion position: the two trees are built
+            // from independently enumerated directories, so positional recursion paired
+            // unrelated files and missed genuinely new ones. A right-side file is "different"
+            // when the left tree has no file at the same relative path or its hash differs.
+            var leftByPath = new Dictionary<string, FileNode>(StringComparer.OrdinalIgnoreCase);
+            CollectByRelativePath(node, leftByPath);
+            var rightNodes = new List<FileNode>();
+            CollectNodes(node0, rightNodes);
+            foreach (var right in rightNodes)
             {
-                if (!node.Equals(node0) && node0 != null) nodes.Add(node0);
-                Compare(node.Left, node0?.Left, ref nodes);
+                var key = IdentityKey(right);
+                if (!leftByPath.TryGetValue(key, out var left) ||
+                    !string.Equals(left.Hash, right.Hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    nodes.Add(right);
+                }
             }
-            else if (node0 != null && node0.Left != null)
-            {
-                nodes.Add(node0);
-                Compare(node?.Left, node0.Left, ref nodes);
-            }
+        }
 
-            if (node != null && node.Right != null)
-            {
-                if (!node.Equals(node0) && node0 != null) nodes.Add(node0);
-                Compare(node.Right, node0?.Right, ref nodes);
-            }
-            else if (node0 != null && node0.Right != null)
-            {
-                nodes.Add(node0);
-                Compare(node?.Right, node0.Right, ref nodes);
-            }
-            else if (node0 != null)
-            {
-                nodes.Add(node0);
-            }
+        private static string IdentityKey(FileNode node) =>
+            !string.IsNullOrEmpty(node.RelativePath) ? node.RelativePath
+                : !string.IsNullOrEmpty(node.FullName) ? node.FullName
+                : node.Name;
+
+        private static void CollectByRelativePath(FileNode node, Dictionary<string, FileNode> into)
+        {
+            if (node == null) return;
+            var key = IdentityKey(node);
+            if (!string.IsNullOrEmpty(key)) into[key] = node;
+            CollectByRelativePath(node.Left, into);
+            CollectByRelativePath(node.Right, into);
+        }
+
+        private static void CollectNodes(FileNode node, List<FileNode> into)
+        {
+            if (node == null) return;
+            into.Add(node);
+            CollectNodes(node.Left, into);
+            CollectNodes(node.Right, into);
         }
 
         /// <summary>

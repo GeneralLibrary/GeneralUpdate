@@ -617,54 +617,39 @@ public class OssStrategy : IStrategy, ICancellableWorkflow
     /// </summary>
     /// <param name="ctx">The update context.</param>
     /// <returns>The result of the hook invocation; defaults to true (continue updating) if the hook throws an exception.</returns>
-    private async Task<bool> SafeOnBeforeUpdateAsync(Hooks.HookContext ctx)
-    {
-        try { return await Hooks.OnBeforeUpdateAsync(ctx).ConfigureAwait(false); }
-        catch (Exception ex) { GeneralTracer.Warn($"OnBeforeUpdateAsync hook failed: {ex.Message}"); return true; }
-    }
+    private Task<bool> SafeOnBeforeUpdateAsync(Hooks.HookContext ctx)
+        => SafeHook.RunBoolAsync(this, "OssStrategy", "OnBeforeUpdateAsync", () => Hooks.OnBeforeUpdateAsync(ctx));
     /// <summary>
     /// Safely invokes the pre-start-app hook, catching and logging exceptions.
     /// </summary>
     /// <param name="ctx">The update context.</param>
-    private async Task SafeOnBeforeStartAppAsync(Hooks.HookContext ctx)
-    {
-        try { await Hooks.OnBeforeStartAppAsync(ctx).ConfigureAwait(false); }
-        catch (Exception ex) { GeneralTracer.Warn($"OnBeforeStartAppAsync hook failed: {ex.Message}"); }
-    }
+    private Task SafeOnBeforeStartAppAsync(Hooks.HookContext ctx)
+        => SafeHook.RunAsync(this, "OssStrategy", "OnBeforeStartAppAsync", () => Hooks.OnBeforeStartAppAsync(ctx));
     /// <summary>
     /// Safely invokes the update error hook, catching and logging exceptions.
     /// </summary>
     /// <param name="ctx">The update context.</param>
     /// <param name="error">The exception that occurred during the update.</param>
-    private async Task SafeOnUpdateErrorAsync(Hooks.HookContext ctx, Exception error)
-    {
-        try { await Hooks.OnUpdateErrorAsync(ctx, error).ConfigureAwait(false); }
-        catch (Exception ex) { GeneralTracer.Warn($"OnUpdateErrorAsync hook failed: {ex.Message}"); }
-    }
+    private Task SafeOnUpdateErrorAsync(Hooks.HookContext ctx, Exception error)
+        => SafeHook.RunAsync(this, "OssStrategy", "OnUpdateErrorAsync", () => Hooks.OnUpdateErrorAsync(ctx, error));
     /// <summary>
     /// Safely invokes the post-update hook, catching and logging exceptions.
     /// </summary>
     /// <param name="ctx">The update context.</param>
-    private async Task SafeOnAfterUpdateAsync(Hooks.HookContext ctx)
-    {
-        try { await Hooks.OnAfterUpdateAsync(ctx).ConfigureAwait(false); }
-        catch (Exception ex) { GeneralTracer.Warn($"OnAfterUpdateAsync hook failed: {ex.Message}"); }
-    }
+    private Task SafeOnAfterUpdateAsync(Hooks.HookContext ctx)
+        => SafeHook.RunAsync(this, "OssStrategy", "OnAfterUpdateAsync", () => Hooks.OnAfterUpdateAsync(ctx));
     /// <summary>
     /// Safely invokes the download completed hook, catching and logging exceptions.
     /// </summary>
     /// <param name="ctx">The update context.</param>
-    private async Task SafeOnDownloadCompletedAsync(Hooks.HookContext ctx)
-    {
-        try
+    private Task SafeOnDownloadCompletedAsync(Hooks.HookContext ctx)
+        => SafeHook.RunAsync(this, "OssStrategy", "OnDownloadCompletedAsync", async () =>
         {
             var downloadCtx = new Hooks.DownloadContext(
                 _configInfo?.MainAppName ?? _configInfo?.UpdateAppName ?? "unknown",
                 _configInfo?.LastVersion ?? "", 0, TimeSpan.Zero, _appPath, true);
             await Hooks.OnDownloadCompletedAsync(downloadCtx).ConfigureAwait(false);
-        }
-        catch (Exception ex) { GeneralTracer.Warn($"OnDownloadCompletedAsync hook failed: {ex.Message}"); }
-    }
+        });
     /// <summary>
     /// Safely reports the update started status, catching and logging exceptions.
     /// </summary>

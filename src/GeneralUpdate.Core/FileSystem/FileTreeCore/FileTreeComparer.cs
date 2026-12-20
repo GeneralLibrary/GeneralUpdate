@@ -142,12 +142,10 @@ public static class FileTreeComparer
         if (old.Entries.Count != updated.Entries.Count) return true;
 
         var oldMap = old.Entries.ToDictionary(e => e.RelativePath, e => e, StringComparer.OrdinalIgnoreCase);
-        var newDict = updated.Entries.ToDictionary(e => e.RelativePath, e => e, StringComparer.OrdinalIgnoreCase);
-
-        foreach (var kv in newDict)
+        foreach (var updatedEntry in updated.Entries)
         {
-            if (!oldMap.TryGetValue(kv.Key, out var oldEntry)) return true;
-            if (oldEntry.Size != kv.Value.Size || oldEntry.LastWriteTimeUtc != kv.Value.LastWriteTimeUtc) return true;
+            if (!oldMap.TryGetValue(updatedEntry.RelativePath, out var oldEntry)) return true;
+            if (oldEntry.Size != updatedEntry.Size || oldEntry.LastWriteTimeUtc != updatedEntry.LastWriteTimeUtc) return true;
         }
         return false;
     }

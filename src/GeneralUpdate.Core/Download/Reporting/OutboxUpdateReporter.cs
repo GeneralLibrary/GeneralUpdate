@@ -16,10 +16,12 @@ namespace GeneralUpdate.Core.Download.Reporting;
 /// Background replays are single-flight; reports enqueued during a drain are picked up by
 /// the next replay instead of racing on the same queue files.
 /// </remarks>
-public sealed class OutboxUpdateReporter : IUpdateReporter
+public sealed class OutboxUpdateReporter : IUpdateReporter, IDisposable
 {
     private readonly PersistentUpdateReporter _outbox;
+    private readonly CancellationTokenSource _disposeCts = new();
     private int _draining;
+    private bool _disposed;
 
     /// <summary>Creates a write-ahead reporter over <paramref name="queueDirectory"/>.</summary>
     /// <param name="queueDirectory">Private per-installation queue directory.</param>
@@ -45,16 +47,29 @@ public sealed class OutboxUpdateReporter : IUpdateReporter
     /// <summary>Replays queued reports inline. Used at startup and before each check cycle.</summary>
     public Task ReplayAsync(CancellationToken token = default) => _outbox.ReplayAsync(token);
 
+    /// <summary>Cancels a running background replay so a disposing process is not held up by network I/O.</summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _disposeCts.Cancel();
+        _disposeCts.Dispose();
+    }
+
     private void TryStartBackgroundDrain()
     {
         // Single flight: one background drain at a time. Reports enqueued while a drain
         // runs are drained by the next ReportAsync / ReplayAsync call.
-        if (Interlocked.CompareExchange(ref _draining, 1, 0) == 1) return;
+        if (_disposed || Interlocked.CompareExchange(ref _draining, 1, 0) == 1) return;
         _ = Task.Run(async () =>
         {
             try
             {
-                await _outbox.ReplayAsync(CancellationToken.None).ConfigureAwait(false);
+                await _outbox.ReplayAsync(_disposeCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_disposed)
+            {
+                // Disposal cancelled the drain; queued reports replay on the next run.
             }
             catch (Exception ex)
             {

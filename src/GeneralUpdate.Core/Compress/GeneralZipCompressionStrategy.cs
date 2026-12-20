@@ -135,7 +135,7 @@ public class GeneralZipCompressionStrategy : ICompressionStrategy
         catch (Exception exception) when (exception is not NotSupportedException and not OperationCanceledException and not ArgumentException)
         {
             GeneralTracer.Error("The Compress method in the GeneralZipCompressionStrategy class throws an exception.", exception);
-            throw new Exception($"Failed to compress archive: {exception.Message}", exception);
+            throw new InvalidOperationException($"Failed to compress archive: {exception.Message}", exception);
         }
     }
 
@@ -253,7 +253,7 @@ public class GeneralZipCompressionStrategy : ICompressionStrategy
         Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
     private static bool IsSamePath(string left, string right) =>
-        string.Equals(Canonical(left), Canonical(right), PathComparison);
+        GeneralUpdate.Core.FileSystem.StorageManager.PathsEqual(Canonical(left), Canonical(right));
 
     private static bool IsInsideDirectory(string path, string directory)
     {

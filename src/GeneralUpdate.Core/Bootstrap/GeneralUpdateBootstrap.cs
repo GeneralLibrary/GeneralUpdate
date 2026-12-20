@@ -48,10 +48,10 @@ namespace GeneralUpdate.Core;
 ///    → PatchMiddleware</c> for each update version.<br/>
 /// 6. <b>App launch</b> — the OS strategy starts the updated main application.
 /// </para>
-    /// <para><b>Extension points:</b> <see cref="AbstractBootstrap{TBootstrap, TStrategy}"/>
-    /// provides fluent methods for injecting custom implementations of hooks, download
-    /// components, network policies, and OS strategy.</para>
-    /// </remarks>
+/// <para><b>Extension points:</b> <see cref="AbstractBootstrap{TBootstrap, TStrategy}"/>
+/// provides fluent methods for injecting custom implementations of hooks, download
+/// components, network policies, and OS strategy.</para>
+/// </remarks>
 /// <example>
 /// <para><b>Standard flow (Client):</b></para>
 /// <code>
@@ -130,8 +130,9 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
     /// <summary>
     /// Confirms the health of a verifying update attempt for this installation. Call from
     /// the updated application once its business readiness checks have passed. Returns
-    /// <c>false</c> when no attempt is currently verifying or it already reached a terminal
-    /// outcome.
+    /// <c>false</c> when no attempt is currently verifying, it already reached a terminal
+    /// outcome, or the confirmation action itself failed (journal inaccessible or the
+    /// transition rejected — check the trace log to tell these apart).
     /// </summary>
     public bool ConfirmHealthy()
     {
@@ -150,7 +151,7 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
         }
         catch (Exception ex)
         {
-            GeneralTracer.Warn($"GeneralUpdateBootstrap: ConfirmHealthy failed: {ex.Message}");
+            GeneralTracer.Error("GeneralUpdateBootstrap: ConfirmHealthy failed.", ex);
             return false;
         }
     }

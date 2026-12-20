@@ -632,15 +632,18 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         DurableUpdateAttemptStore? journal = null;
         if (useJournal)
         {
-            // Single-flight per installation: if another application instance already owns
-            // an active attempt, this cycle yields (packages/contract belong to it).
+            // Single-flight per installation: proceed only when this call created the
+            // attempt or took it over from a dead owner (Downloading phase AND this
+            // process is the recorded owner). Anything else belongs to a live owner
+            // instance and this cycle yields — touching its packages would race it.
             journal = new DurableUpdateAttemptStore(_configInfo.InstallPath);
             var active = journal.TryBeginDownloadingAttempt(
                 UpdateStateDirectory.ForInstall(_configInfo.InstallPath, _configInfo.StateDirectory),
                 _configInfo.LastVersion!, downloadPlan.IsForcibly);
-            if (active.Phase != UpdateAttemptPhase.Downloading)
+            if (active.Phase != UpdateAttemptPhase.Downloading ||
+                active.LauncherPid != Process.GetCurrentProcess().Id)
             {
-                GeneralTracer.Warn($"ClientStrategy: another instance is preparing attempt {active.AttemptId:N}; yielding this update check.");
+                GeneralTracer.Warn($"ClientStrategy: attempt {active.AttemptId:N} is owned by another instance (phase {active.Phase}, pid {active.LauncherPid}); yielding this update check.");
                 return;
             }
             _attemptId = active.AttemptId;
@@ -872,15 +875,15 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         await LaunchUpgradeProcessAsync().ConfigureAwait(false);
     }
 
+    /// <summary>Exit-install fallback hook, wired by the bootstrap to the scheduler.</summary>
+    internal Action<Guid>? ArmExitFallback { get; set; }
+
     /// <summary>
     /// Raises the ready notification: dispatches <see cref="UpdateReadyEventArgs"/> to
     /// registered listeners (handlers may block, e.g. show a dialog) and then hands the
     /// install decision to the scheduler. Without a scheduler (direct strategy use in
     /// tests) the staged update simply stays ready.
     /// </summary>
-    /// <summary>Exit-install fallback hook, wired by the bootstrap to the scheduler.</summary>
-    internal Action<Guid>? ArmExitFallback { get; set; }
-
     private async Task RaiseReadyAsync()
     {
         var args = new UpdateReadyEventArgs(
@@ -917,6 +920,14 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
         {
             var journal = new DurableUpdateAttemptStore(_configInfo!.InstallPath);
             var record = journal.GetAttempt(_attemptId);
+            // Ownership guard: a failure in this process must never tear down an attempt
+            // another instance created or already advanced past preparation. Attempts
+            // recorded before owner pids existed (pid 0) keep the legacy behaviour.
+            if (record.LauncherPid != 0 && record.LauncherPid != Process.GetCurrentProcess().Id)
+            {
+                GeneralTracer.Warn($"ClientStrategy: attempt {_attemptId:N} is owned by process {record.LauncherPid}; leaving it untouched.");
+                return;
+            }
             journal.MarkFailed(_attemptId);
             journal.CleanupAttemptArtifacts(record);
         }
@@ -932,26 +943,18 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     /// </summary>
     private void CaptureDiagnosticFailure(string phase, int? category, Exception? exception)
     {
-        try
+        Diagnostics.DiagnosticCapture.Capture(DiagnosticUploader, "ClientStrategy", new Diagnostics.DiagnosticFailureContext
         {
-            if (DiagnosticUploader == null) return;
-            DiagnosticUploader.Capture(new Diagnostics.DiagnosticFailureContext
-            {
-                Phase = phase,
-                Category = category,
-                RecordId = _mainRecordId != 0 ? _mainRecordId : (_upgradeRecordId != 0 ? _upgradeRecordId : null),
-                RecordType = _reportType,
-                AttemptId = _attemptId == Guid.Empty ? null : _attemptId.ToString("D"),
-                ClientVersion = _configInfo?.ClientVersion ?? string.Empty,
-                TargetVersion = _configInfo?.LastVersion ?? string.Empty,
-                ExceptionType = exception?.GetType().Name,
-                Message = exception?.Message,
-            });
-        }
-        catch (Exception captureEx)
-        {
-            GeneralTracer.Warn($"ClientStrategy: diagnostic capture failed: {captureEx.Message}");
-        }
+            Phase = phase,
+            Category = category,
+            RecordId = _mainRecordId != 0 ? _mainRecordId : (_upgradeRecordId != 0 ? _upgradeRecordId : null),
+            RecordType = _reportType,
+            AttemptId = _attemptId == Guid.Empty ? null : _attemptId.ToString("D"),
+            ClientVersion = _configInfo?.ClientVersion ?? string.Empty,
+            TargetVersion = _configInfo?.LastVersion ?? string.Empty,
+            ExceptionType = exception?.GetType().Name,
+            Message = exception?.Message,
+        });
     }
 
     /// <summary>
@@ -1064,12 +1067,8 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
 
         // Fallback: custom IStrategy (non-AbstractStrategy).
         // For a custom strategy we can't use the platform path resolution, so we
-        // fall back to a simple InstallPath + UpdateAppName lookup.
-        var updaterDir = !string.IsNullOrWhiteSpace(_configInfo!.UpdatePath)
-            ? (Path.IsPathRooted(_configInfo.UpdatePath)
-                ? _configInfo.UpdatePath
-                : Path.Combine(_configInfo.InstallPath, _configInfo.UpdatePath))
-            : _configInfo.InstallPath;
+        // fall back to the shared InstallPath + UpdateAppName lookup.
+        var updaterDir = AbstractStrategy.ResolveUpdateDir(_configInfo!);
         var appPath = Path.Combine(updaterDir, _configInfo.UpdateAppName);
         if (!File.Exists(appPath))
             throw new FileNotFoundException($"Upgrade application not found: {appPath}");
@@ -1220,15 +1219,7 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     /// </summary>
     /// <returns>An <see cref="Hooks.HookContext"/> instance containing the current update information.</returns>
     private Hooks.HookContext BuildUpdateContext()
-    {
-        return new Hooks.HookContext(
-            _configInfo?.UpdateAppName ?? "unknown",
-            _configInfo?.InstallPath ?? AppDomain.CurrentDomain.BaseDirectory,
-            _configInfo?.ClientVersion ?? "0.0.0",
-            _configInfo?.LastVersion,
-            AppType.Client
-        );
-    }
+        => GeneralUpdate.Core.Hooks.HookContext.Create(_configInfo, AppType.Client);
 
     /// <summary>
     /// Safely invokes the pre-update hook. If the hook throws an exception, logs a warning
@@ -1237,75 +1228,37 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     /// </summary>
     /// <param name="ctx">The update context.</param>
     /// <returns>The value returned by the hook; returns <c>false</c> if the hook throws an exception.</returns>
-    private async Task<bool> SafeOnBeforeUpdateAsync(Hooks.HookContext ctx)
-    {
-        try
-        {
-            return await Hooks.OnBeforeUpdateAsync(ctx).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"OnBeforeUpdateAsync hook failed: {ex.Message}");
-            return false;
-        }
-    }
+    private Task<bool> SafeOnBeforeUpdateAsync(Hooks.HookContext ctx)
+        => SafeHook.RunBoolAsync(this, "ClientStrategy", "OnBeforeUpdateAsync", () => Hooks.OnBeforeUpdateAsync(ctx));
 
     /// <summary>
     /// Safely invokes the pre-start-app hook. If the hook throws an exception, logs a warning and continues the flow.
     /// </summary>
     /// <param name="ctx">The update context.</param>
-    private async Task SafeOnBeforeStartAppAsync(Hooks.HookContext ctx)
-    {
-        try
-        {
-            await Hooks.OnBeforeStartAppAsync(ctx).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"OnBeforeStartAppAsync hook failed: {ex.Message}");
-        }
-    }
+    private Task SafeOnBeforeStartAppAsync(Hooks.HookContext ctx)
+        => SafeHook.RunAsync(this, "ClientStrategy", "OnBeforeStartAppAsync", () => Hooks.OnBeforeStartAppAsync(ctx));
 
     /// <summary>
     /// Safely invokes the update error hook. If the hook throws an exception, logs a warning.
     /// </summary>
     /// <param name="ctx">The update context.</param>
     /// <param name="error">The exception that occurred during the update.</param>
-    private async Task SafeOnUpdateErrorAsync(Hooks.HookContext ctx, Exception error)
-    {
-        try
-        {
-            await Hooks.OnUpdateErrorAsync(ctx, error).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"OnUpdateErrorAsync hook failed: {ex.Message}");
-        }
-    }
+    private Task SafeOnUpdateErrorAsync(Hooks.HookContext ctx, Exception error)
+        => SafeHook.RunAsync(this, "ClientStrategy", "OnUpdateErrorAsync", () => Hooks.OnUpdateErrorAsync(ctx, error));
 
     /// <summary>
     /// Safely invokes the post-update hook (after upgrade packages are applied). If the hook throws an exception, logs a warning.
     /// </summary>
     /// <param name="ctx">The update context.</param>
-    private async Task SafeOnAfterUpdateAsync(Hooks.HookContext ctx)
-    {
-        try
-        {
-            await Hooks.OnAfterUpdateAsync(ctx).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"OnAfterUpdateAsync hook failed: {ex.Message}");
-        }
-    }
+    private Task SafeOnAfterUpdateAsync(Hooks.HookContext ctx)
+        => SafeHook.RunAsync(this, "ClientStrategy", "OnAfterUpdateAsync", () => Hooks.OnAfterUpdateAsync(ctx));
 
     /// <summary>
     /// Safely invokes the download completed hook. If the hook throws an exception, logs a warning.
     /// </summary>
     /// <param name="ctx">The update context.</param>
-    private async Task SafeOnDownloadCompletedAsync(Hooks.HookContext ctx, Download.Abstractions.DownloadReport? downloadReport = null)
-    {
-        try
+    private Task SafeOnDownloadCompletedAsync(Hooks.HookContext ctx, Download.Abstractions.DownloadReport? downloadReport = null)
+        => SafeHook.RunAsync(this, "ClientStrategy", "OnDownloadCompletedAsync", async () =>
         {
             // Surface real download telemetry to subscribers instead of fabricated zeros.
             var totalBytes = downloadReport?.TotalBytes ?? 0;
@@ -1318,12 +1271,7 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
                 _configInfo?.TempPath,
                 allOk);
             await Hooks.OnDownloadCompletedAsync(downloadCtx).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"OnDownloadCompletedAsync hook failed: {ex.Message}");
-        }
-    }
+        });
 
     /// <summary>
     /// Safely reports the update started status. If the report fails, logs a warning.

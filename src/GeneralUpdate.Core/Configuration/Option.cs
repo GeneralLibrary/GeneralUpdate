@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Text;
-using System.Collections.Generic;
 
 namespace GeneralUpdate.Core.Configuration
 {
@@ -124,6 +123,12 @@ namespace GeneralUpdate.Core.Configuration
 
         public static Option<bool?> PatchEnabled { get; } = ValueOf<bool?>("PATCH", true);
 
+        /// <remarks>
+        ///     Defaults to <c>true</c> since 11.0.0 (previously <c>false</c>): updates stage a
+        ///     pre-change snapshot in the journal and can roll back when health verification
+        ///     fails. Set to <c>false</c> to restore the legacy immediate-install behaviour
+        ///     without a rollback capability.
+        /// </remarks>
         public static Option<bool?> BackupEnabled { get; } = ValueOf<bool?>("BACKUP", true);
 
         public static Option<bool> LaunchClientAfterUpdate { get; } = ValueOf<bool>("LAUNCHCLIENTAFTERUPDATE", true);

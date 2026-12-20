@@ -37,23 +37,21 @@ public class CompressProvider
         strategy.Decompress(archivePath, destinationPath, encoding, password);
     }
 
-    private static ICompressionStrategy GetCompressionStrategy(Format compressType) => compressType switch
+    /// <summary>
+    /// Replaceable strategy factory — the injection point for custom formats. Assign a
+    /// delegate that returns an <see cref="ICompressionStrategy"/> for the requested
+    /// <see cref="Format"/>; return <c>null</c> to fall back to the GeneralZip-backed
+    /// default. Follows the same process-wide configuration model as
+    /// <c>HttpClientProvider.SetSslValidationPolicy</c>: set it once during host startup.
+    /// </summary>
+    public static Func<Format, ICompressionStrategy?>? CustomStrategyFactory { get; set; }
+
+    private static ICompressionStrategy GetCompressionStrategy(Format compressType)
     {
-        Format.Zip => new GeneralZipCompressionStrategy(Format.Zip),
-        Format.SevenZip => new GeneralZipCompressionStrategy(Format.SevenZip),
-        Format.Rar => new GeneralZipCompressionStrategy(Format.Rar),
-        Format.Tar => new GeneralZipCompressionStrategy(Format.Tar),
-        Format.TarGz => new GeneralZipCompressionStrategy(Format.TarGz),
-        Format.TarBz2 => new GeneralZipCompressionStrategy(Format.TarBz2),
-        Format.GZip => new GeneralZipCompressionStrategy(Format.GZip),
-        Format.BZip2 => new GeneralZipCompressionStrategy(Format.BZip2),
-        Format.Xz => new GeneralZipCompressionStrategy(Format.Xz),
-        Format.Zstd => new GeneralZipCompressionStrategy(Format.Zstd),
-        Format.Lz4 => new GeneralZipCompressionStrategy(Format.Lz4),
-        Format.Brotli => new GeneralZipCompressionStrategy(Format.Brotli),
-        Format.Cpio => new GeneralZipCompressionStrategy(Format.Cpio),
-        Format.Iso => new GeneralZipCompressionStrategy(Format.Iso),
-        Format.Cab => new GeneralZipCompressionStrategy(Format.Cab),
-        _ => throw new ArgumentException("Compression format is not supported!")
-    };
+        var custom = CustomStrategyFactory?.Invoke(compressType);
+        if (custom != null) return custom;
+        if (!Enum.IsDefined(typeof(Format), compressType))
+            throw new ArgumentException($"Compression format is not supported: {compressType}");
+        return new GeneralZipCompressionStrategy(compressType);
+    }
 }

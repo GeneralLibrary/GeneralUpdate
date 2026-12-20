@@ -240,6 +240,17 @@ public class DiffPipeline
         var cleanFailures = new List<Exception>();
         using var semaphore = new SemaphoreSlim(_options.MaxDegreeOfParallelism);
 
+        // Index previous-version nodes by relative path: Match filters candidates by
+        // path+name, so handing it the (usually single) bucket avoids rescanning the
+        // whole node list for every changed file (O(n^2) on large update sets).
+        var leftNodesByPath = new Dictionary<string, List<FileNode>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var leftNode in leftNodes)
+        {
+            if (!leftNodesByPath.TryGetValue(leftNode.RelativePath, out var bucket))
+                leftNodesByPath[leftNode.RelativePath] = bucket = new List<FileNode>(1);
+            bucket.Add(leftNode);
+        }
+
         var tasks = differentFiles.Select(file => Task.Run(async () =>
         {
             await semaphore.WaitAsync(cancellationToken);
@@ -248,7 +259,10 @@ public class DiffPipeline
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var tempDir = GetTempDirectory(file, targetPath, patchPath);
-                var oldFile = _cleanMatcher.Match(file, leftNodes);
+                var oldFile = _cleanMatcher.Match(file,
+                    leftNodesByPath.TryGetValue(file.RelativePath, out var candidates)
+                        ? candidates
+                        : (IEnumerable<FileNode>)Array.Empty<FileNode>());
 
                 if (oldFile != null)
                 {
@@ -408,6 +422,17 @@ public class DiffPipeline
         var applyFailures = new List<Exception>();
         using var semaphore = new SemaphoreSlim(_options.MaxDegreeOfParallelism);
 
+        // Pre-group patch files by mirror-relative directory: the per-file candidate
+        // lookup below must not rescan the whole patch list (O(n*m) on large sets).
+        var patchesByDirectory = new Dictionary<string, List<FileInfo>>(PathKeyComparer);
+        foreach (var patchFile in patchFiles)
+        {
+            var patchDirectory = GetRelativeDirectory(patchPath, patchFile.FullName);
+            if (!patchesByDirectory.TryGetValue(patchDirectory, out var patchBucket))
+                patchesByDirectory[patchDirectory] = patchBucket = new List<FileInfo>();
+            patchBucket.Add(patchFile);
+        }
+
         var matchedPairs = new List<(FileInfo OldFile, FileInfo PatchFile)>();
         foreach (var oldFile in oldFiles)
         {
@@ -415,10 +440,9 @@ public class DiffPipeline
             // alone across a flat list pairs e.g. plugins/a/x.dll with plugins/b/x.dll.patch
             // whenever two updated files share a name.
             var relativeDir = GetRelativeDirectory(appPath, oldFile.FullName);
-            var candidates = patchFiles
-                .Where(pf => string.Equals(
-                    GetRelativeDirectory(patchPath, pf.FullName), relativeDir, PathComparison))
-                .ToList();
+            var candidates = patchesByDirectory.TryGetValue(relativeDir, out var bucket)
+                ? bucket
+                : (IEnumerable<FileInfo>)Array.Empty<FileInfo>();
             var patchFile = _dirtyMatcher.Match(oldFile, candidates);
             if (patchFile != null)
                 matchedPairs.Add((oldFile, patchFile));
@@ -475,6 +499,9 @@ public class DiffPipeline
     /// <summary>Path comparison used for mirror-directory matching (Windows is case-insensitive).</summary>
     private static readonly StringComparison PathComparison =
         Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private static readonly System.Collections.Generic.IEqualityComparer<string> PathKeyComparer =
+        Path.DirectorySeparatorChar == '\\' ? System.StringComparer.OrdinalIgnoreCase : System.StringComparer.Ordinal;
 
     /// <summary>
     /// Returns the directory of <paramref name="fullPath"/> relative to <paramref name="root"/>
@@ -579,7 +606,11 @@ public class DiffPipeline
         {
             // Clean up the half-written temp file; the original stays intact
             // (File.Replace is atomic, and failures before it never touch the original).
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best-effort cleanup */ }
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); }
+            catch (Exception cleanupEx)
+            {
+                GeneralTracer.Warn($"DiffPipeline: failed to clean up the temp file '{tempPath}': {cleanupEx.Message}");
+            }
             throw;
         }
     }

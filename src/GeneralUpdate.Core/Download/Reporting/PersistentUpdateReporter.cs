@@ -30,9 +30,6 @@ public sealed class PersistentUpdateReporter : IUpdateReporter
         if (_lockTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(lockTimeout));
     }
 
-    /// <summary>Whether the queue currently holds at least one pending report.</summary>
-    public bool HasPending => PendingFiles().Length > 0;
-
     /// <summary>
     /// Persists the report without sending and without contending with the replay lock:
     /// file names are timestamp+GUID so concurrent enqueues cannot collide, and a slow
@@ -125,22 +122,6 @@ public sealed class PersistentUpdateReporter : IUpdateReporter
         root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
         value.TryGetInt32(out _);
 
-    private async Task<FileStream> AcquireLockAsync(CancellationToken token)
-    {
-        Directory.CreateDirectory(_directory);
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        while (true)
-        {
-            token.ThrowIfCancellationRequested();
-            try
-            {
-                return new FileStream(Path.Combine(_directory, "queue.lock"), FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException) when (started.Elapsed < _lockTimeout)
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(100), token).ConfigureAwait(false);
-            }
-        }
-    }
+    private Task<FileStream> AcquireLockAsync(CancellationToken token)
+        => ReportQueueLock.AcquireAsync(_directory, "queue.lock", _lockTimeout, token);
 }

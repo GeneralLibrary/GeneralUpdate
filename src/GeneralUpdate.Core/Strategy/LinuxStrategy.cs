@@ -26,12 +26,12 @@ namespace GeneralUpdate.Core.Strategy;
 ///        then releases the tracer and gracefully exits the current updater process.</item>
 /// </list>
 /// </para>
-    /// <para>
-    /// Unlike the Windows strategy, the Linux strategy has no extra helper-process launch logic.
-    /// The patching feature is controlled by the <c>PatchEnabled</c> configuration.
-    /// </para>
-    /// </remarks>
-    public class LinuxStrategy : AbstractStrategy
+/// <para>
+/// Unlike the Windows strategy, the Linux strategy has no extra helper-process launch logic.
+/// The patching feature is controlled by the <c>PatchEnabled</c> configuration.
+/// </para>
+/// </remarks>
+public class LinuxStrategy : AbstractStrategy
 {
     /// <summary>
     /// Creates the pipeline context containing target version information and patch path.
@@ -63,14 +63,14 @@ namespace GeneralUpdate.Core.Strategy;
     /// <list type="number">
     ///   <item><c>HashMiddleware</c> — Computes and verifies file hashes to ensure data integrity.</item>
     ///   <item><c>CompressMiddleware</c> — Decompresses the downloaded update package.</item>
-    ///   <item><c>PatchMiddleware</c> — (Optional) Applies binary patches. Only enabled when <c>_configinfo.PatchEnabled</c> is true.</item>
+    ///   <item><c>PatchMiddleware</c> — (Optional) Applies binary patches. Only enabled when <c>_configInfo.PatchEnabled</c> is true.</item>
     /// </list>
     /// </remarks>
     protected override PipelineBuilder BuildPipeline(PipelineContext context)
     {
         var packageType = context.Get<int?>("PackageType");
-        var needsPatch = _configinfo.PatchEnabled == true && packageType != (int)PackageType.Full;
-        GeneralTracer.Info($"GeneralUpdate.Core.LinuxStrategy.BuildPipeline: assembling middleware pipeline. PatchEnabled={_configinfo.PatchEnabled}, PackageType={packageType}, NeedsPatch={needsPatch}");
+        var needsPatch = _configInfo.PatchEnabled == true && packageType != (int)PackageType.Full;
+        GeneralTracer.Info($"GeneralUpdate.Core.LinuxStrategy.BuildPipeline: assembling middleware pipeline. PatchEnabled={_configInfo.PatchEnabled}, PackageType={packageType}, NeedsPatch={needsPatch}");
         var builder = new PipelineBuilder(context)
             .UseMiddleware<HashMiddleware>()
             .UseMiddleware<CompressMiddleware>()
@@ -105,7 +105,7 @@ namespace GeneralUpdate.Core.Strategy;
             var appName = LaunchAppName ?? throw new InvalidOperationException("LaunchAppName must be set before calling StartAppAsync.");
             var appPath = ResolveAppPath(appName, UseUpdatePath);
             if (string.IsNullOrEmpty(appPath))
-                throw new Exception($"Can't find the app {appName}!");
+                throw new System.IO.FileNotFoundException($"Can't find the app {appName}!", appName);
 
             GeneralTracer.Info($"GeneralUpdate.Core.LinuxStrategy.StartApp: launching app={appPath}");
             using var process = StartProcess(new ProcessStartInfo(appPath) { UseShellExecute = false });

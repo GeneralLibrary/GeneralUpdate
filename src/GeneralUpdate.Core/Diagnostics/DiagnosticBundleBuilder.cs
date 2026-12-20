@@ -93,9 +93,9 @@ public static class DiagnosticBundleBuilder
         }
         catch
         {
-            TryDelete(staging);
-            TryDelete(zipPath);
-            TryDelete(Path.Combine(diagnosticsDirectory, guid.ToString("D") + ".meta.json"));
+            GeneralUpdate.Core.FileSystem.FileCleanup.TryDeleteFile(staging, "DiagnosticBundleBuilder");
+            GeneralUpdate.Core.FileSystem.FileCleanup.TryDeleteFile(zipPath, "DiagnosticBundleBuilder");
+            GeneralUpdate.Core.FileSystem.FileCleanup.TryDeleteFile(Path.Combine(diagnosticsDirectory, guid.ToString("D") + ".meta.json"), "DiagnosticBundleBuilder");
             throw;
         }
     }
@@ -151,7 +151,9 @@ public static class DiagnosticBundleBuilder
         writer.WriteString("clientVersion", failure.ClientVersion);
         writer.WriteString("targetVersion", failure.TargetVersion);
         if (!string.IsNullOrEmpty(failure.ExceptionType)) writer.WriteString("exceptionType", failure.ExceptionType);
-        if (!string.IsNullOrEmpty(failure.Message)) writer.WriteString("message", failure.Message);
+        // Sanitized: exception messages can embed download URLs (e.g. HttpRequestException
+        // text) whose query strings carry signed-URL tokens — see SanitizeTrace.
+        if (!string.IsNullOrEmpty(failure.Message)) writer.WriteString("message", SanitizeTrace(failure.Message));
         writer.WriteEndObject();
     }
 
@@ -234,22 +236,6 @@ public static class DiagnosticBundleBuilder
         var bytes = Encoding.UTF8.GetBytes(json);
         stream.Write(bytes, 0, bytes.Length);
         stream.Flush(true);
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.SetAttributes(path, FileAttributes.Normal);
-                File.Delete(path);
-            }
-        }
-        catch (Exception ex)
-        {
-            GeneralTracer.Warn($"DiagnosticBundleBuilder: failed to delete '{path}': {ex.Message}");
-        }
     }
 
     private static string Truncate(string? value, int maxChars)

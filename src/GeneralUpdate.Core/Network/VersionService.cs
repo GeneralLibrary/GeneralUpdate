@@ -351,37 +351,9 @@ namespace GeneralUpdate.Core.Network
         /// </remarks>
         private static bool ShouldRetry(Exception ex, CancellationToken callerToken)
         {
-            // Caller-initiated cancellation must never be retried.
-            if (callerToken.IsCancellationRequested) return false;
-            // HttpClient timeout surfaces as TaskCanceledException, which derives from
-            // OperationCanceledException — it must be classified before the OCE guard
-            // below, otherwise the documented timeout retry never fires.
-            if (ex is TaskCanceledException or TimeoutException or System.IO.IOException) return true;
-            if (ex is OperationCanceledException) return false;
-            if (ex is HttpRequestException h)
-            {
-#if NET5_0_OR_GREATER
-                // A status code means the server answered: transient statuses retry, 4xx does not.
-                if (h.StatusCode.HasValue)
-                {
-                    var code = (int)h.StatusCode.Value;
-                    return code == 408 || code == 429 || code >= 500;
-                }
-#endif
-
-                // No status code: the request never got an HTTP response (connection
-                // reset, DNS failure, TLS error). The transport error is usually wrapped.
-                for (var inner = ex.InnerException; inner != null; inner = inner.InnerException)
-                {
-                    if (inner is System.Net.Sockets.SocketException or System.IO.IOException) return true;
-                }
-
-                var message = h.Message ?? "";
-                return message.Contains("timeout", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("timed out", StringComparison.OrdinalIgnoreCase)
-                    || message.Contains("connection", StringComparison.OrdinalIgnoreCase);
-            }
-            return false;
+            // Caller-initiated cancellation must never be retried; everything else is
+            // classified by the shared transient-error decision tree (see Utilities.TransientError).
+            return !callerToken.IsCancellationRequested && Utilities.TransientError.IsRetryable(ex);
         }
     }
 }
