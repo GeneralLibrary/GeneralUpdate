@@ -43,6 +43,31 @@ if (args.Length == 3 && args[0] == "attempt-read")
     return;
 }
 
+if (args.Length == 4 && args[0] == "attempt-begin-live")
+{
+    // Cross-process single-flight scenario A: this probe creates a fresh attempt it owns
+    // (its own pid + start time are journalled) and stays alive, so the test process can
+    // verify that a second instance yields to a live owner.
+    var record = new DurableUpdateAttemptStore(args[1]).TryBeginDownloadingAttempt(
+        UpdateStateDirectory.ForInstall(args[1], args[2]), "2.0.0", isForcibly: false);
+    if (record.Phase != UpdateAttemptPhase.Downloading ||
+        record.LauncherPid != Process.GetCurrentProcess().Id)
+        throw new InvalidOperationException(
+            $"Expected a fresh attempt owned by this probe, got phase {record.Phase} pid {record.LauncherPid}.");
+    File.WriteAllText(args[3], $"{record.AttemptId:D}|{record.LauncherPid}");
+    Thread.Sleep(Timeout.Infinite);
+}
+
+if (args.Length == 3 && args[0] == "attempt-begin-exit")
+{
+    // Cross-process single-flight scenario B: this probe creates an attempt it owns and
+    // exits immediately, leaving a dead-owner Downloading record for takeover.
+    var record = new DurableUpdateAttemptStore(args[1]).TryBeginDownloadingAttempt(
+        UpdateStateDirectory.ForInstall(args[1], args[2]), "2.0.0", isForcibly: false);
+    Console.WriteLine($"{record.AttemptId:D}|{record.LauncherPid}");
+    return;
+}
+
 if (args.Length == 5 && args[0] == "snapshot-create")
 {
     var installPath = args[1];

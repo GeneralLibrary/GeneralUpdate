@@ -568,6 +568,16 @@ public sealed class DurableUpdateAttemptStore
         {
             GeneralTracer.Warn($"DurableUpdateAttemptStore: failed to delete attempt artifacts for {record.AttemptId}: {ex.Message}");
         }
+
+        // Terminal journals carry no recovery value: delete them so the attempts directory
+        // cannot grow unbounded and a restored previous-version binary (which may predate
+        // the newest journal format) never trips over leftover records. Non-terminal
+        // attempts keep their journal — recovery may still need it.
+        if (record.Phase is UpdateAttemptPhase.Committed or UpdateAttemptPhase.RolledBack or UpdateAttemptPhase.Failed)
+        {
+            FileSystem.FileCleanup.TryDeleteFile(StatePath(record.AttemptId), "DurableUpdateAttemptStore");
+            FileSystem.FileCleanup.TryDeleteFile(CreationPath(record.AttemptId), "DurableUpdateAttemptStore");
+        }
     }
 
     private static void TryDeleteDirectory(string? path)

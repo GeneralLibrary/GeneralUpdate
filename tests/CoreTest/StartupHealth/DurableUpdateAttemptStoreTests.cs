@@ -902,6 +902,98 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
         Assert.False(DurableUpdateAttemptStore.IsOwnerAlive(self.Id, DateTime.MinValue.Ticks + 1));
     }
 
+    [Fact]
+    public void CleanupAttemptArtifacts_removes_terminal_journal_but_keeps_open_attempt()
+    {
+        var installPath = Path.Combine(_root, "install-terminal-cleanup");
+        Directory.CreateDirectory(installPath);
+        var store = new DurableUpdateAttemptStore(installPath);
+        var journalDirectory = DurableUpdateAttemptStore.GetDirectory(installPath);
+
+        // Terminal (Failed): the journal and its creation sentinel are removed.
+        var terminal = store.BeginAttempt();
+        store.MarkDownloading(terminal, "2.0.0", Path.Combine(installPath, "pkg-a"), isForcibly: false);
+        store.MarkFailed(terminal);
+        store.CleanupAttemptArtifacts(store.GetAttempt(terminal));
+        Assert.False(File.Exists(Path.Combine(journalDirectory, terminal.ToString("N") + ".state")));
+        Assert.False(File.Exists(Path.Combine(journalDirectory, terminal.ToString("N") + ".created")));
+        Assert.Null(store.FindActiveAttempt());
+
+        // Non-terminal (Downloading): the journal must survive for recovery.
+        var open = store.BeginAttempt();
+        store.MarkDownloading(open, "2.0.0", Path.Combine(installPath, "pkg-b"), isForcibly: false);
+        store.CleanupAttemptArtifacts(store.GetAttempt(open));
+        Assert.True(File.Exists(Path.Combine(journalDirectory, open.ToString("N") + ".state")));
+        Assert.Equal(UpdateAttemptPhase.Downloading, store.GetAttempt(open).Phase);
+    }
+
+    [Fact]
+    public void Cross_process_single_flight_yields_to_live_owner_and_takes_over_after_exit()
+    {
+        var installPath = Path.Combine(_root, "install-xprocess-live");
+        Directory.CreateDirectory(installPath);
+        var stateRoot = UpdateStateDirectory.ForInstall(installPath);
+        var readyFile = Path.Combine(_root, "xprocess-live.ready");
+
+        using var owner = StartProbe("attempt-begin-live", installPath, stateRoot, readyFile);
+        try
+        {
+            // Wait until the live owner probe has journalled its attempt.
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (!File.Exists(readyFile))
+            {
+                Assert.True(DateTime.UtcNow < deadline, "The live-owner probe never became ready.");
+                if (owner.HasExited) throw new Xunit.Sdk.XunitException("The live-owner probe exited early.");
+                Thread.Sleep(100);
+            }
+
+            var parts = File.ReadAllText(readyFile).Split('|');
+            var attemptId = Guid.Parse(parts[0]);
+            var ownerPid = int.Parse(parts[1]);
+
+            // A second instance must yield to the live owner: same attempt, unchanged pid.
+            var store = new DurableUpdateAttemptStore(installPath);
+            var yielded = store.TryBeginDownloadingAttempt(stateRoot, "3.0.0", isForcibly: false);
+            Assert.Equal(attemptId, yielded.AttemptId);
+            Assert.Equal(UpdateAttemptPhase.Downloading, yielded.Phase);
+            Assert.Equal(ownerPid, yielded.LauncherPid);
+
+            // The owner dies; the next instance takes the same attempt over in place.
+            owner.Kill();
+            owner.WaitForExit();
+            var takeover = store.TryBeginDownloadingAttempt(stateRoot, "3.0.0", isForcibly: false);
+            Assert.Equal(attemptId, takeover.AttemptId);
+            Assert.Equal(Process.GetCurrentProcess().Id, takeover.LauncherPid);
+            Assert.Equal(Process.GetCurrentProcess().Id, store.GetAttempt(attemptId).LauncherPid);
+        }
+        finally
+        {
+            if (!owner.HasExited) owner.Kill();
+        }
+    }
+
+    [Fact]
+    public void Cross_process_dead_owner_attempt_is_taken_over()
+    {
+        var installPath = Path.Combine(_root, "install-xprocess-dead");
+        Directory.CreateDirectory(installPath);
+        var stateRoot = UpdateStateDirectory.ForInstall(installPath);
+
+        // Another process created an attempt (journalling its own pid) and exited.
+        var output = RunProbe("attempt-begin-exit", installPath, stateRoot);
+        var parts = output.Split('|');
+        var attemptId = Guid.Parse(parts[0]);
+
+        var store = new DurableUpdateAttemptStore(installPath);
+        var takeover = store.TryBeginDownloadingAttempt(stateRoot, "3.0.0", isForcibly: false);
+
+        Assert.Equal(attemptId, takeover.AttemptId);
+        Assert.Equal(UpdateAttemptPhase.Downloading, takeover.Phase);
+        Assert.Equal(Process.GetCurrentProcess().Id, takeover.LauncherPid);
+        // The ownership transfer is persisted for later recovery decisions.
+        Assert.Equal(Process.GetCurrentProcess().Id, store.GetAttempt(attemptId).LauncherPid);
+    }
+
     /// <summary>Starts a helper process that is guaranteed to stay alive for a few seconds.</summary>
     private static Process StartLongLivedProcess()
     {
