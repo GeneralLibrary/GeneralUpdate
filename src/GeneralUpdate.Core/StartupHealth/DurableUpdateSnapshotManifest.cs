@@ -86,6 +86,29 @@ internal static class DurableUpdateSnapshotManifest
         VerifyEntries(fullSnapshotPath, manifest.Entries);
     }
 
+    /// <summary>
+    /// Reads the snapshot manifest and verifies its identity against the journal value,
+    /// returning the relative paths of all file entries (directories excluded). Used by
+    /// rollback to distinguish pre-update files from files the new version introduced.
+    /// </summary>
+    internal static IReadOnlyList<string> ReadPaths(string installPath, Guid attemptId, string expectedManifestHash)
+    {
+        if (!IsSha256(expectedManifestHash))
+            throw new InvalidDataException("The update snapshot manifest identity is missing or malformed.");
+
+        var path = ManifestPath(installPath, attemptId);
+        RejectReparsePointIfPresent(path);
+        var bytes = File.ReadAllBytes(path);
+        if (!string.Equals(ToHex(Hash(bytes)), expectedManifestHash, StringComparison.Ordinal))
+            throw new InvalidDataException("The update snapshot manifest identity does not match the attempt journal.");
+
+        var manifest = Deserialize(bytes);
+        var filePaths = new List<string>(manifest.Entries.Count);
+        foreach (var entry in manifest.Entries)
+            if (!entry.IsDirectory) filePaths.Add(entry.Path);
+        return filePaths;
+    }
+
     internal static void EnsureNoReparsePointsInExistingPath(string path)
     {
         var fullPath = Path.GetFullPath(path);

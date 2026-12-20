@@ -28,16 +28,10 @@ namespace GeneralUpdate.Core.Configuration
     /// <seealso cref="UpdateRequest" />
     /// <seealso cref="UpdateContext" />
     /// <seealso cref="ProcessContract" />
-    public abstract class UpdateConfiguration
-    {
-        /// <summary>
-        /// Optional caller-owned durable update-attempt identifier. Null preserves legacy behavior.
-        /// The caller must persist a non-empty ID and never reuse it.
-        /// </summary>
-        public Guid? DurableUpdateAttemptId { get; set; }
-
-        /// <summary>
-        ///     The executable file name of the updater application (e.g., "Update.exe").
+public abstract class UpdateConfiguration
+{
+    /// <summary>
+    ///     The executable file name of the updater application (e.g., "Update.exe").
         ///     When the client needs to launch the upgrade process, this name is used to locate and start the updater.
         /// </summary>
         /// <remarks>
@@ -163,16 +157,6 @@ namespace GeneralUpdate.Core.Configuration
         public string ReportUrl { get; set; }
 
         /// <summary>
-        ///     The name of the process to terminate before starting the update.
-        ///     Typically used to shut down conflicting background processes (e.g., the "Bowl" process).
-        /// </summary>
-        /// <remarks>
-        ///     In the update workflow, the system attempts to terminate the process matching this name before
-        ///     launching the upgrade process, to avoid file-locking issues that could cause the update to fail.
-        /// </remarks>
-        public string Bowl { get; set; }
-
-        /// <summary>
         ///     The URL scheme used for update requests (e.g., "http" or "https").
         ///     This scheme determines the protocol used when communicating with the update server.
         /// </summary>
@@ -217,8 +201,7 @@ namespace GeneralUpdate.Core.Configuration
         ///         When set to <see cref="AppType.Client" />, launches <c>UpdateAppName</c> (the upgrade process).
         ///     </para>
         ///     <para>
-        ///         When set to <see cref="AppType.Upgrade" />, launches the <c>MainAppName</c> main application
-        ///         and the Bowl process.
+        ///         When set to <see cref="AppType.Upgrade" />, launches the <c>MainAppName</c> main application.
         ///     </para>
         /// </remarks>
         public AppType? AppType { get; set; }
@@ -269,5 +252,48 @@ namespace GeneralUpdate.Core.Configuration
         ///     </para>
         /// </remarks>
         public int MaxChainBeforeFallback { get; set; } = 8;
+
+        /// <summary>
+        ///     Whether full diagnostic bundles (OS info, event log, failure context, trace
+        ///     excerpt) are collected and uploaded on update failure. When disabled, only the
+        ///     basic update-status reports are sent. Computed from
+        ///     set on the configuration object (<c>DiagnosticUploadEnabled</c>).
+        /// </summary>
+        public bool DiagnosticUploadEnabled { get; set; }
+
+        /// <summary>Diagnostic upload endpoint; empty disables diagnostic upload even when enabled.</summary>
+        public string? DiagnosticUploadUrl { get; set; }
+
+        /// <summary>
+        ///     Extra HTTP headers attached to every diagnostic upload request. Host-identity
+        ///     semantics (tenant headers, signatures) stay host-side: this library never
+        ///     interprets the keys. Requests also pass through the global
+        ///     <c>HttpClientProvider.ApplyAuthAsync</c> pipeline (auth provider + custom headers).
+        /// </summary>
+        public Dictionary<string, string>? DiagnosticUploadHeaders { get; set; }
+
+        /// <summary>
+        ///     Extra multipart form fields attached to every diagnostic upload request
+        ///     (e.g. a server-specific identity field). The library never interprets the keys.
+        /// </summary>
+        public Dictionary<string, string>? DiagnosticUploadFormFields { get; set; }
+
+        /// <summary>Event-log collection window for diagnostic bundles (Windows only).</summary>
+        public TimeSpan DiagnosticEventLogWindow { get; set; } = TimeSpan.FromHours(24);
+
+        /// <summary>
+        ///     RSA public key (XML format) used to verify update package signatures; null
+        ///     disables signature verification. A deployment/integration parameter and
+        ///     therefore part of the configuration object rather than an Option.
+        /// </summary>
+        public string? PackageSignaturePublicKey { get; set; }
+
+        /// <summary>
+        ///     Optional override for the persistent update-state root (packages, report
+        ///     outbox, diagnostics). When empty, the default is derived from the
+        ///     installation path under the local application-data directory. This is a
+        ///     host deployment detail and therefore travels with the configuration object.
+        /// </summary>
+        public string? StateDirectory { get; set; }
     }
 }

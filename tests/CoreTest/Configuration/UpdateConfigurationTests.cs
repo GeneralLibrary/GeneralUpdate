@@ -83,13 +83,6 @@ public class UpdateConfigurationTests
     }
 
     [Fact]
-    public void Ctor_Bowl_DefaultsToNull()
-    {
-        var config = new TestableConfig();
-        Assert.Null(config.Bowl);
-    }
-
-    [Fact]
     public void Ctor_Scheme_DefaultsToNull()
     {
         var config = new TestableConfig();
@@ -125,7 +118,6 @@ public class UpdateConfigurationTests
             Formats = new List<string> { ".log" },
             Directories = new List<string> { "temp" },
             ReportUrl = "https://report.example.com",
-            Bowl = "Bowl.exe",
             Scheme = "https",
             Token = FixtureValues.BearerToken,
             DriverDirectory = "C:\\Drivers"
@@ -141,7 +133,6 @@ public class UpdateConfigurationTests
         Assert.Single(config.Formats);
         Assert.Single(config.Directories);
         Assert.Equal("https://report.example.com", config.ReportUrl);
-        Assert.Equal("Bowl.exe", config.Bowl);
         Assert.Equal("https", config.Scheme);
         Assert.Equal("bearer-token", config.Token);
         Assert.Equal("C:\\Drivers", config.DriverDirectory);

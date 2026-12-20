@@ -276,12 +276,19 @@ public class DefaultDownloadOrchestrator : IDownloadOrchestrator
                         if (!_options.VerifyChecksum)
                         {
                             GeneralTracer.Info($"DefaultDownloadOrchestrator: checksum verification skipped for {asset.Name} (VerifyChecksum=false).");
-                            return downloadResult;
                         }
 
                         try
                         {
-                            await pipeline.ProcessAsync(destPath, ct).ConfigureAwait(false);
+                            if (_options.VerifyChecksum)
+                                await pipeline.ProcessAsync(destPath, ct).ConfigureAwait(false);
+                            // Signature verification — opt-in via options.SignaturePublicKey.
+                            // Runs independently of the checksum switch: a configured signing
+                            // key always enforces signatures. It stays inside the same guarded
+                            // block so a failed verification deletes the file and drives a
+                            // retry like a corrupt download.
+                            if (!string.IsNullOrWhiteSpace(_options.SignaturePublicKey))
+                                VerifyPackageSignature(asset, destPath, _options.SignaturePublicKey);
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException)
                         {
@@ -408,6 +415,20 @@ public class DefaultDownloadOrchestrator : IDownloadOrchestrator
     /// </summary>
     private Configuration.Format ResolveArchiveFormat(DownloadAsset asset)
         => Configuration.FormatExtensions.FromExtension(asset.Format, _options.Format);
+
+    /// <summary>
+    /// Verifies the package's RSA-SHA256 signature against the configured public key.
+    /// Throws <see cref="InvalidDataException"/> on failure so the caller deletes the
+    /// file, classifies the failure as <c>Verify</c> and drives the retry policy.
+    /// </summary>
+    private static void VerifyPackageSignature(DownloadAsset asset, string filePath, string publicKeyXml)
+    {
+        if (string.IsNullOrWhiteSpace(asset.Signature))
+            throw new InvalidDataException($"Package '{asset.Name}' carries no signature while signature verification is enabled.");
+        if (!Security.PackageSignatureVerifier.Verify(filePath, asset.Signature, publicKeyXml, out var error))
+            throw new InvalidDataException($"Package '{asset.Name}' failed signature verification: {error}");
+        GeneralTracer.Info($"DefaultDownloadOrchestrator: signature verified for {asset.Name}.");
+    }
 
     /// <summary>Wraps progress reporting to include the asset name.</summary>
     private sealed class AssetProgressReporter : IProgress<DownloadProgress>

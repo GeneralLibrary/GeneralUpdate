@@ -62,6 +62,13 @@ public class DownloadOrchestratorOptions
     public Configuration.Format Format { get; set; } = Configuration.Format.Zip;
 
     /// <summary>
+    /// RSA public key (XML format) used to verify package signatures. Null disables
+    /// signature verification. When set, every package must carry a valid
+    /// RSA-SHA256 signature over its SHA-256 digest (see <c>Security.PackageSignatureVerifier</c>).
+    /// </summary>
+    public string? SignaturePublicKey { get; set; }
+
+    /// <summary>
     /// Creates a <see cref="DownloadOrchestratorOptions"/> from <see cref="Configuration.UpdateContext"/>.
     /// </summary>
     public static DownloadOrchestratorOptions From(Configuration.UpdateContext config)
@@ -76,6 +83,7 @@ public class DownloadOrchestratorOptions
             DiffMode = config.DiffMode,
             DownloadTimeout = TimeSpan.FromSeconds(config.DownloadTimeOut > 0 ? config.DownloadTimeOut : 30),
             Format = config.Format,
+            SignaturePublicKey = string.IsNullOrWhiteSpace(config.PackageSignaturePublicKey) ? null : config.PackageSignaturePublicKey,
         };
     }
 

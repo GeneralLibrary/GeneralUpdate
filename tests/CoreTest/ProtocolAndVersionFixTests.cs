@@ -1,5 +1,5 @@
 using GeneralUpdate.Core.Hubs;
-using GeneralUpdate.Core.Silent;
+using GeneralUpdate.Core.Scheduling;
 using GeneralUpdate.Core.Utilities;
 using Microsoft.AspNetCore.SignalR.Client;
 
@@ -57,11 +57,11 @@ public class ProtocolAndVersionFixTests
         }
     }
 
-    // ── Silent poll interval is clamped to a sane floor ──
+    // ── Poll interval is clamped to a sane floor ──
 
     [Fact]
-    public void SilentOrchestrator_MinimumPollInterval_IsPositive()
+    public void UpdateScheduler_MinimumPollInterval_IsPositive()
     {
-        Assert.True(SilentPollOrchestrator.MinimumPollInterval >= TimeSpan.FromSeconds(1));
+        Assert.True(UpdateScheduler.MinimumPollInterval >= TimeSpan.FromSeconds(1));
     }
 }

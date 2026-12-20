@@ -62,13 +62,8 @@ namespace CoreTest.Bootstrap
         [Fact] public void PatchEnabled_True() => Assert.NotNull(B().SetOption(Option.PatchEnabled, true));
         [Fact] public void PatchEnabled_False() => Assert.NotNull(B().SetOption(Option.PatchEnabled, false));
         [Fact] public void BackupEnabled_False() => Assert.NotNull(B().SetOption(Option.BackupEnabled, false));
-        [Fact] public void Silent_True() => Assert.NotNull(B().SetOption(Option.Silent, true));
         #endregion
 
-        #region Silent
-        [Theory][InlineData(15)][InlineData(30)][InlineData(60)]
-        public void SilentPollInterval_Various(int m) => Assert.NotNull(B().SetOption(Option.SilentPollIntervalMinutes, m));
-        #endregion
 
         #region Download Performance
         [Theory][InlineData(1)][InlineData(3)][InlineData(5)][InlineData(10)]
@@ -187,13 +182,11 @@ namespace CoreTest.Bootstrap
                 .SetOption(Option.DownloadTimeout, 120)
                 .SetOption(Option.PatchEnabled, true)
                 .SetOption(Option.BackupEnabled, true)
-                .SetOption(Option.Silent, false)
                 .SetOption(Option.MaxConcurrency, 4)
                 .SetOption(Option.EnableResume, true)
                 .SetOption(Option.RetryCount, 5)
                 .SetOption(Option.VerifyChecksum, true)
                 .SetOption(Option.RetryInterval, TimeSpan.FromSeconds(2))
-                .SetOption(Option.SilentPollIntervalMinutes, 30)
                 .SetConfig(new UpdateRequest
                 {
                     UpdateUrl = "https://update.example.com/api/v2",
@@ -207,12 +200,11 @@ namespace CoreTest.Bootstrap
             Assert.NotNull(b);
         }
 
-        [Fact] public void Chain_SilentClient()
+        [Fact] public void Chain_PollClient()
         {
             var b = new GeneralUpdateBootstrap()
                 .SetOption(Option.AppType, AppType.Client)
-                .SetOption(Option.Silent, true)
-                .SetOption(Option.SilentPollIntervalMinutes, 15)
+                .SetOption(Option.PollInterval, TimeSpan.FromMinutes(15))
                 .SetConfig(new UpdateRequest { UpdateUrl = "https://api.example.com", MainAppName = "MyApp.exe", ClientVersion = "1.0.0", InstallPath = _testDir, AppSecretKey = FixtureValues.SingleKey, Scheme = "https", Token = FixtureValues.SingleToken });
             Assert.NotNull(b);
         }
@@ -245,7 +237,7 @@ namespace CoreTest.Bootstrap
                 ProductId = "enterprise-app-v4",
                 UpdateLogUrl = "https://enterprise.com/releases",
                 ReportUrl = "https://telemetry.enterprise.com/api/report",
-                Scheme = "HMAC", Token = FixtureValues.HmacProdSecret, Bowl = "Bowl.exe",
+                Scheme = "HMAC", Token = FixtureValues.HmacProdSecret,
                 Files = new List<string> { "*.pdb" },
                 Formats = new List<string> { ".log", ".tmp" },
                 Directories = new List<string> { "logs", "temp" }
@@ -259,7 +251,6 @@ namespace CoreTest.Bootstrap
                 .SetOption(Option.DownloadTimeout, 120)
                 .SetOption(Option.PatchEnabled, true)
                 .SetOption(Option.BackupEnabled, true)
-                .SetOption(Option.Silent, false)
                 .SetOption(Option.MaxConcurrency, 4)
                 .SetOption(Option.EnableResume, true)
                 .SetOption(Option.RetryCount, 5)

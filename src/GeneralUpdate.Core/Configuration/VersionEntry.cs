@@ -145,6 +145,14 @@ public class VersionEntry : VersionIdentity
     public bool IsPasswordPlaintext { get; set; }
 
     /// <summary>
+    ///     The Base64-encoded RSA-SHA256 signature over the package's SHA-256 digest.
+    ///     Optional: verified by the client when a signing public key is configured
+    ///     (<c>UpdateRequest.PackageSignaturePublicKey</c>); ignored otherwise.
+    /// </summary>
+    [JsonPropertyName("signature")]
+    public string? Signature { get; set; }
+
+    /// <summary>
     ///     The size of the update package file in bytes.
     /// </summary>
     [JsonPropertyName("size")]

@@ -25,7 +25,7 @@ public class IpcHardeningTests : IDisposable
         "app", _root, "1.0.0", "2.0.0", null,
         Encoding.UTF8, "ZIP", 30, "secret",
         new List<VersionEntry> { new() { Version = "2.0.0", Name = "pkg.zip" } },
-        null, _root, null, null, null, AuthScheme.Hmac,
+        null, _root, null, null, AuthScheme.Hmac,
         null, null, null, null,
         new List<string>(), new List<string>(), new List<string>(), null, true);
 

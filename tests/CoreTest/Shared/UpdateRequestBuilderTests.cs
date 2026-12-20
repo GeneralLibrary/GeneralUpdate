@@ -475,23 +475,6 @@ namespace CoreTest.Shared
         }
 
         /// <summary>
-        /// Tests that SetBowl correctly sets the bowl process name.
-        /// </summary>
-        [Fact]
-        public void SetBowl_WithValidValue_SetsBowl()
-        {
-            // Arrange
-            var builder = CreateBuilderWithRequiredFields();
-            var bowlProcess = "Bowl.exe";
-
-            // Act
-            var config = builder.SetBowl(bowlProcess).Build();
-
-            // Assert
-            Assert.Equal(bowlProcess, config.Bowl);
-        }
-
-        /// <summary>
         /// Tests that SetDriverDirectory correctly sets the driver directory.
         /// </summary>
         [Fact]

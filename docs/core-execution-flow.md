@@ -1,4 +1,4 @@
-﻿---
+---
 sidebar_position: 4
 ---
 
@@ -14,7 +14,7 @@ sidebar_position: 4
 > - 中间件管道的设计和工作原理
 > - Chain 失败时自动 Full 回退的容错机制
 > - IPC 通信如何跨进程传递更新任务
-> - Silent Mode 延迟更新的设计意图
+> - 就绪通知（UpdateReady）与安装时机的决策模型
 
 ---
 
@@ -30,7 +30,7 @@ sidebar_position: 4
 8. [Chain→Full 回退机制](#8-chainfull-回退机制)
 9. [IPC 通信协议](#9-ipc-通信协议)
 10. [UpdateStrategy：Upgrade 进程的执行流程](#10-updatestrategyupgrade-进程的执行流程)
-11. [Silent Mode：延迟升级机制](#11-silent-mode延迟升级机制)
+11. [就绪通知与安装时机](#11-就绪通知与安装时机)
 12. [OS 策略的平台差异](#12-os-策略的平台差异)
 13. [错误恢复全景](#13-错误恢复全景)
 14. [关键代码路径索引](#14-关键代码路径索引)
@@ -225,9 +225,7 @@ flowchart TB
     subgraph CLIENT["ClientStrategy 执行流程"]
         direction TB
 
-        START(["启动"]) --> CS0["CallSmallBowlHomeAsync()\n杀掉冲突的升级进程"]
-
-        CS0 --> CS1["版本校验\nHttpDownloadSource.ListAsync()\n请求服务端获取 Assets 列表"]
+        START(["启动"]) --> CS1["版本校验\nHttpDownloadSource.ListAsync()\n请求服务端获取 Assets 列表"]
 
         CS1 --> CS2{"IsMainUpdate?\nIsUpgradeUpdate?"}
         CS2 -- "None" --> EXIT_NOOP["Dispatch Empty Event\n直接返回"]
@@ -283,21 +281,7 @@ flowchart TB
 
 ### 3.2 步骤详解
 
-#### Step 1：清理冲突进程（CallSmallBowlHomeAsync）
-
-```csharp
-// ClientStrategy.cs:985-1002
-// 在开始更新前，杀掉正在运行的升级进程（Bowl）
-// 防止它们持有文件锁，导致后续备份或替换失败
-private async Task CallSmallBowlHomeAsync(string processName)
-{
-    var processes = Process.GetProcessesByName(processName);
-    foreach (var process in processes)
-        await GracefulExit.ShutdownAsync(process);
-}
-```
-
-#### Step 2：版本校验
+#### Step 1：版本校验
 
 ```csharp
 // 构造下载源（默认 HTTP）
@@ -1249,102 +1233,84 @@ Upgrade 进程
 
 ---
 
-## 11. Silent Mode：延迟升级机制
+## 11. 就绪通知与安装时机
 
-Silent Mode 是标准更新流程的一种变体，唯一的区别是**启动升级进程的时机从"立即"变成了"进程退出时"**。
-
-### 11.1 标准模式 vs 静默模式
-
-```
-标准模式：
-  [下载 → IPC → 立起 Upgrade → 退出] → Upgrade 运行 → 启动主程序
-
-静默模式：
-  [下载 → IPC → 用户继续工作 → 进程退出 → 拉起 Upgrade] → Upgrade 运行 → 启动主程序
-```
-
-静默模式的流程是相同的，只是被拆成了两段：
-
-```
-PollLoopAsync (后台线程):
-  ClientStrategy.ExecuteAsync() → HasPreparedClientUpdate = true → IPC 已写入 → 循环退出
-  （此时用户完全无感知，继续正常使用应用）
-
-AppDomain.ProcessExit (进程退出时):
-  SilentPollOrchestrator.OnProcessExit → LaunchUpgradeProcessSync()
-  → Upgrade 进程启动 → 应用更新 → 下次启动时版本已更新
-```
-
-### 11.2 完整流程图
-
-```mermaid
-flowchart TB
-    subgraph SILENT["Silent Mode 完整时序"]
-
-        S_START["GeneralUpdateBootstrap\n.LaunchSilentAsync()"] --> S_SETUP["创建 SilentPollOrchestrator\nstrategy.LaunchAfterPrepare = false"]
-
-        S_SETUP --> S_REGISTER["注册 AppDomain.ProcessExit\n事件处理"]
-        S_REGISTER --> S_BG["启动后台 PollLoopAsync\nTask.Run"]
-
-        subgraph BG_LOOP["后台轮询线程"]
-            LOOP_CHECK["检查 CancellationToken\n&& _prepared == 0"]
-
-            LOOP_CHECK --> LOOP_EXEC["ClientStrategy.ExecuteAsync()\n完整跑：校验→下载→IPC"]
-
-            LOOP_EXEC --> LOOP_PREP{"HasPreparedClientUpdate?"}
-
-            LOOP_PREP -- "Yes" --> LOOP_DONE["_prepared = 1\nIPC 文件已写入\n退出循环"]
-
-            LOOP_PREP -- "No" --> LOOP_WAIT["Task.Delay(PollInterval)\n默认 1 小时"]
-
-            LOOP_WAIT --> LOOP_CHECK
-        end
-
-        LOOP_DONE --> S_WAIT["应用正常运行\n用户无感知"]
-        S_WAIT --> S_EXIT["应用退出"]
-
-        S_EXIT --> PROCESS_EXIT["AppDomain.ProcessExit 触发"]
-
-        PROCESS_EXIT --> ON_EXIT["OnProcessExit()"]
-
-        ON_EXIT --> CHECK{"._prepared == 1\n&& _updaterStarted == 0?"}
-
-        CHECK -- Yes --> LAUNCH_SYNC["ClientStrategy.LaunchUpgradeProcessSync()"]
-
-        LAUNCH_SYNC --> SYNC_STEPS["1. 运行 OnBeforeStartApp 钩子\n2. 用 OS 策略解析升级程序路径\n3. Process.Start(Upgrade.exe)\n4. 不调用 GracefulExit（进程已在退出）"]
-
-        SYNC_STEPS --> UPGRADE_START["Upgrade 进程启动\n读 IPC → 应用更新 → 下次启动主程序"]
-    end
-```
-
-### 11.3 TryLaunchUpgrade — 兜底方法
+标准更新和轮询更新共用同一条流程，差别只在于"是否轮询"和"就绪后何时安装"。
+两者由 `Option.PollInterval` 与 `UpdateReady` 事件表达：
 
 ```csharp
-// SilentPollOrchestrator.cs:187-210
-// 如果 AppDomain.ProcessExit 不可靠（如 Ctrl+C）
-// 可以手动调用这个方法拉起升级进程
-public bool TryLaunchUpgrade()
-{
-    if (_prepared != 1 || Interlocked.Exchange(ref _updaterStarted, 1) == 1)
-        return false;
+var bootstrap = new GeneralUpdateBootstrap()
+    .SetSource("https://api.example.com", "my-key")
+    .SetOption(Option.AppType, AppType.Client);
 
-    _strategy.LaunchUpgradeProcessSync();
-    return true;
-}
+// 不注册事件：程序退出时安装（默认）
+// 注册事件：处理器决定立即安装还是退出时安装
+bootstrap.AddListenerUpdateReady((s, e) =>
+{
+    // 事件在后台线程触发；弹窗需切换到 UI 线程并阻塞等待用户选择
+    var install = Application.Current.Dispatcher.Invoke(() =>
+        MessageBox.Show($"发现新版本 {e.TargetVersion}，是否立即安装？",
+            "更新", MessageBoxButton.YesNo) == MessageBoxResult.Yes);
+    e.InstallNow = install;
+});
+
+await bootstrap.LaunchAsync();
 ```
 
----
+### 11.1 触发与决策时序
+
+```
+启动时检查（Task.Run，后台线程）
+  → 下载 + 校验 + 备份 + MarkReady
+  → 派发 UpdateReady 事件（所有处理器顺序执行，可阻塞）
+  → 汇总 InstallNow：
+      true  → 认领安装（journal Ready→Installing CAS，单飞）
+              → 拉起更新器 → 请求退出
+      false → 注册 ProcessExit 钩子（退出时认领 + 拉起）
+```
+
+要点：
+
+| 约定 | 说明 |
+|------|------|
+| 触发线程 | 三个触发时机（首次检查、轮询、就绪态重通知）都在后台线程；UI 处理器自行 marshal 并阻塞 |
+| 决策语义 | 任一处理器设置 `InstallNow = true` 即立即安装；异常按未设置处理；默认退出时安装 |
+| 无超时 | 用户不点框就一直等；强杀进程不会触发退出安装，下次启动发现就绪态再通知一次 |
+| 单飞 | 立即安装与退出安装共用一次 journal 认领，多实例/弹窗期间关窗都不会双重安装 |
+| 就绪重通知 | 启动时发现 `Ready` 会复核包完整后再次派发事件，方便提示"重启以完成更新" |
+
+### 11.2 轮询模式
+
+`SetOption(Option.PollInterval, TimeSpan.FromMinutes(60))` 让首次检查完成后
+在后台循环轮询（下限 30 秒）。处于 `Ready`/`Installing`/`Verifying` 阶段时
+跳过检查，避免与更新器竞争。
+
+### 11.3 切换自检
+
+更新器应用完包之后并不立即退出，而是作为守护者等待新版的健康结果：
+
+```
+Installing（拉起前认领） → 应用包 → 写回 manifest → 记录安装后文件清单
+  → MarkVerifying(120s 窗口)
+  → LaunchClientAfterUpdate=true：拉起新版并守护
+        新版确认健康 → Committed（清理快照/包目录、上报成功）
+        新版崩溃 / 超时 → ClaimRecovery → 恢复快照（镜像回滚）
+                          → 记录失败版本 → 上报失败 → 拉起旧版
+  → LaunchClientAfterUpdate=false：直接退出，由新版下次启动自检
+```
+
+新版确认健康的三种方式：调用 `GeneralUpdateBootstrap.ConfirmHealthy()`；
+注册 `StartupHealthHooks<T>()` 由 Bootstrap 执行自检钩子；什么都不做——
+进程存活超过 30 秒宽限期后自动确认。启动恢复逻辑详见
+`docs/durable-update-attempts.md`。
 
 ## 12. OS 策略的平台差异
 
 | 方面 | Windows | Linux | macOS |
 |------|---------|-------|-------|
 | **管道构建** | `Hash→Compress→Patch(IfNeeded)` | 同上 | 同上 |
-| **启动主程序** | 拉起应用 + 可选 Bowl 守护进程 → `GracefulExit.CurrentProcessAsync()` | 只拉起应用 → `GracefulExit` | 只拉起应用，额外 `File.Exists` 验证 |
+| **启动主程序** | 拉起应用 → `GracefulExit.CurrentProcessAsync()` | 只拉起应用 → `GracefulExit` | 只拉起应用，额外 `File.Exists` 验证 |
 | **路径大小写** | 不敏感 | 敏感 | 不敏感（APFS 默认） |
-| **Bowl 支持** | ✅ 支持崩溃守护 | ❌ | ❌ |
-
-Bowl 是一个 Windows-only 的崩溃守护进程。当主程序意外退出时，Bowl 可以检测到并重新拉起。在更新流程中，Bowl 会被 ClientStrategy 的 `CallSmallBowlHomeAsync()` 先杀死以避免文件锁。
 
 ---
 
@@ -1414,8 +1380,9 @@ private void TryRollback()
 | IPC Provider | `Ipc/IProcessInfoProvider.cs` | `EncryptedFileProcessContractProvider` |
 | ProcessContract 定义 | `Configuration/ProcessContract.cs` | 全部字段 |
 | Configuration 映射 | `Configuration/ConfigurationMapper.cs` | `MapToProcessContract()` |
-| 静默模式轮询 | `Silent/SilentPollOrchestrator.cs` | `PollLoopAsync()` @L116 |
-| 静默模式退出时拉起 | `Silent/SilentPollOrchestrator.cs` | `OnProcessExit()` @L156 |
+| 就绪通知与安装决策 | `Scheduling/UpdateScheduler.cs` | `HandleReadyNotificationAsync()` |
+| 启动恢复 | `Scheduling/UpdateScheduler.cs` | `RecoverOnStartupAsync()` |
+| 更新器守护与回滚 | `Strategy/UpdateStrategy.cs` | `GuardNewVersionAsync()` / `RollBackAsync()` |
 | Upgrade 角色 | `Strategy/UpdateStrategy.cs` | `ExecuteAsync()` |
 | 管道上下文数据契约 | `Pipeline/PipelineContext.cs` | ConcurrentDictionary |
 | OS 策略解析 | `Bootstrap/OsStrategyResolver.cs` | `Resolve()` / `GetPlatform()` |

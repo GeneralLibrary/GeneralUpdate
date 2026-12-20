@@ -49,19 +49,25 @@ public class OptionStaticTests
     [Fact]
     public void BackupEnabled_HasCorrectDefault()
     {
-        Assert.False(Option.BackupEnabled.DefaultValue);
+        Assert.True(Option.BackupEnabled.DefaultValue);
     }
 
     [Fact]
-    public void Silent_HasCorrectDefault()
+    public void StartupHealthTimeout_HasCorrectDefault()
     {
-        Assert.False(Option.Silent.DefaultValue);
+        Assert.Equal(TimeSpan.FromSeconds(120), Option.StartupHealthTimeout.DefaultValue);
     }
 
     [Fact]
-    public void SilentPollIntervalMinutes_HasCorrectDefault()
+    public void StartupVerificationEnabled_HasCorrectDefault()
     {
-        Assert.Equal(60, Option.SilentPollIntervalMinutes.DefaultValue);
+        Assert.True(Option.StartupVerificationEnabled.DefaultValue);
+    }
+
+    [Fact]
+    public void PollInterval_HasCorrectDefault()
+    {
+        Assert.Null(Option.PollInterval.DefaultValue);
     }
 
     [Fact]

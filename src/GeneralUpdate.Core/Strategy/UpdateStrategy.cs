@@ -1,9 +1,16 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using GeneralUpdate.Core.Configuration;
 using GeneralUpdate.Core.Event;
+using GeneralUpdate.Core.FileSystem;
 using GeneralUpdate.Core.Pipeline;
+using GeneralUpdate.Core.Scheduling;
+using GeneralUpdate.Core.StartupHealth;
 
 namespace GeneralUpdate.Core.Strategy;
 
@@ -31,7 +38,7 @@ namespace GeneralUpdate.Core.Strategy;
 ///   <item><description>Calls the <see cref="Hooks.IUpdateHooks.OnBeforeStartAppAsync"/> hook,
 ///   allowing the caller to perform additional operations before launching the main application
 ///   (such as setting executable permissions or preparing resource files).</description></item>
-///   <item><description>Launches the main application (<c>MainAppName</c>) and the Bowl helper process through the OS strategy.</description></item>
+///   <item><description>Launches the main application (<c>MainAppName</c>) through the OS strategy.</description></item>
 /// </list>
 /// </para>
 /// <para>
@@ -99,18 +106,34 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
     }
 
     /// <summary>
+    /// Optional diagnostic uploader: when configured (host opted in), apply and rollback
+    /// failures build and persist a full diagnostic bundle (schema 3) for later upload.
+    /// </summary>
+    internal Diagnostics.DiagnosticUploader? DiagnosticUploader { get; set; }
+
+    /// <summary>
     /// Executes the upgrade-side update flow. Follows the lifecycle order: pre-update hook, OS update pipeline,
-    /// post-update hook, pre-start-app hook, and main application launch.
+    /// post-update hook, verification phase, and either guarding the new version or launching it unguarded.
     /// </summary>
     public async Task ExecuteAsync()
     {
         if (_configInfo == null) throw new InvalidOperationException("UpdateStrategy not configured.");
 
         var ctx = BuildUpdateContext();
+        var journal = new DurableUpdateAttemptStore(_configInfo.InstallPath);
+        var record = journal.FindActiveAttempt();
+
         try
         {
-            EnsureDurableAttemptSupported();
             GeneralTracer.Debug("UpdateStrategy.ExecuteAsync start.");
+
+            if (record?.Phase == UpdateAttemptPhase.Verifying)
+            {
+                // Launched to roll back an update whose new version never confirmed healthy.
+                _osStrategy!.Create(_configInfo);
+                await RollBackAsync(journal, record).ConfigureAwait(false);
+                return;
+            }
 
             // Hooks: allow cancellation before applying updates
             if (!await SafeOnBeforeUpdateAsync(ctx).ConfigureAwait(false))
@@ -120,6 +143,14 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
             }
 
             _osStrategy!.Create(_configInfo);
+
+            // Journal-managed installs publish outcomes only after health confirmation.
+            if (record != null && record.Phase is UpdateAttemptPhase.Ready or UpdateAttemptPhase.Installing)
+                _configInfo!.SuppressPackageSuccessReports = true;
+
+            // Wait for the launching application to exit before touching its files.
+            if (record is { LauncherPid: > 0 })
+                await WaitForProcessExitAsync(record.LauncherPid).ConfigureAwait(false);
 
             // Apply MainApp updates -- Client already applied Upgrade packages, IPC only has MainApp versions
             var pipelineSucceeded = true;
@@ -156,7 +187,10 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
             // restart it with old files, causing it to re-detect the update and loop.
             if (!pipelineSucceeded)
             {
+                if (record != null && record.Phase is UpdateAttemptPhase.Ready or UpdateAttemptPhase.Installing)
+                    MarkAttemptFailed(journal, record);
                 var failEx = new InvalidOperationException("MainApp pipeline did not complete successfully.");
+                CaptureDiagnosticFailure("Apply", Download.Reporting.FailureCategory.Apply, failEx);
                 await SafeOnUpdateErrorAsync(ctx, failEx).ConfigureAwait(false);
                 if (_osStrategy is not AbstractStrategy { HasReportedPackageFailures: true })
                     await SafeReportUpdateFailedAsync(ctx, failEx).ConfigureAwait(false);
@@ -167,20 +201,28 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
             // Hooks: after all updates applied
             await SafeOnAfterUpdateAsync(ctx).ConfigureAwait(false);
 
+            if (record != null && record.Phase is UpdateAttemptPhase.Ready or UpdateAttemptPhase.Installing)
+            {
+                // Journal-managed install: enter the verifying phase and either guard the
+                // new version or hand the confirmation over to it. The success report is
+                // sent only after the health confirmation, not on file application.
+                await VerifyNewVersionAsync(journal, record).ConfigureAwait(false);
+                return;
+            }
+
             // Report: update applied successfully — uses the first Client package's RecordId
             await SafeReportUpdateAppliedAsync(ctx).ConfigureAwait(false);
 
             // Hooks: before starting main app (e.g. chmod +x on Linux/macOS)
             await SafeOnBeforeStartAppAsync(ctx).ConfigureAwait(false);
 
-            // Delegate to OS strategy: launch MainAppName + Bowl.
-            // Skip if silent mode requested no-launch (e.g. maintenance windows).
+            // Delegate to OS strategy: launch the main application.
+            // Skip if the caller requested no-launch (e.g. maintenance windows).
             if (_configInfo.LaunchClientAfterUpdate)
             {
                 if (_osStrategy is AbstractStrategy abs2)
                 {
                     abs2.LaunchAppName = _configInfo.MainAppName;
-                    abs2.LaunchBowl = true;
                 }
 
                 await _osStrategy.StartAppAsync();
@@ -192,10 +234,319 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
         }
         catch (Exception ex)
         {
+            if (record != null && record.Phase is UpdateAttemptPhase.Ready or UpdateAttemptPhase.Installing)
+                MarkAttemptFailed(journal, record);
+            CaptureDiagnosticFailure("Update", null, ex);
             await SafeOnUpdateErrorAsync(ctx, ex).ConfigureAwait(false);
             await SafeReportUpdateFailedAsync(ctx, ex).ConfigureAwait(false);
             GeneralTracer.Error("UpdateStrategy.ExecuteAsync failed.", ex);
             EventManager.Instance.Dispatch(this, new ExceptionEventArgs(ex, ex.Message));
+        }
+    }
+
+    /// <summary>
+    /// Enters the verifying phase and either stays alive as the new version's guardian or
+    /// hands the health confirmation over to the new version itself.
+    /// </summary>
+    private async Task VerifyNewVersionAsync(DurableUpdateAttemptStore journal, DurableUpdateAttemptRecord record)
+    {
+        // Record the post-install path inventory for exact rollback, then publish the
+        // verification deadline.
+        string? postInstallHash = null;
+        try
+        {
+            postInstallHash = PostInstallPathsManifest.CreateAndPublish(
+                _configInfo!.InstallPath, record.AttemptId, _configInfo.InstallPath);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: failed to record the post-install inventory: {ex.Message}");
+        }
+
+        var window = _configInfo!.StartupHealthTimeout;
+        journal.MarkVerifying(record.AttemptId, window, postInstallHash,
+            _configInfo.UpdateVersions?.FirstOrDefault()?.RecordId ?? 0,
+            _configInfo.ReportType);
+        GeneralTracer.Info($"UpdateStrategy: packages applied; attempt {record.AttemptId:N} is verifying (window {window}).");
+
+        if (!_configInfo.LaunchClientAfterUpdate)
+        {
+            // No guardian: the new version confirms on its next startup (or the host does
+            // it explicitly via ConfirmHealthy). The updater exits without watching.
+            GeneralTracer.Info("UpdateStrategy: LaunchClientAfterUpdate=false; verification is left to the new version.");
+            GeneralTracer.Dispose();
+            return;
+        }
+
+        await GuardNewVersionAsync(journal, record).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Launches the new version and stays alive as its guardian: commits the attempt when
+    /// the new version confirms healthy (or exits cleanly), rolls back to the pre-update
+    /// snapshot when it crashes or misses the deadline.
+    /// </summary>
+    private async Task GuardNewVersionAsync(DurableUpdateAttemptStore journal, DurableUpdateAttemptRecord record)
+    {
+        await SafeOnBeforeStartAppAsync(BuildUpdateContext()).ConfigureAwait(false);
+
+        Process? child;
+        try
+        {
+            if (_osStrategy is not AbstractStrategy abs)
+                throw new InvalidOperationException("Guardian mode requires the built-in OS strategy.");
+            child = abs.LaunchCaptured(_configInfo!.MainAppName, preferUpdatePath: false);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Error("UpdateStrategy: failed to launch the new version.", ex);
+            EventManager.Instance.Dispatch(this, new ExceptionEventArgs(ex, ex.Message));
+            await RollBackAsync(journal, record).ConfigureAwait(false);
+            return;
+        }
+
+        GeneralTracer.Info($"UpdateStrategy: guarding new version (PID {child!.Id}) until attempt {record.AttemptId:N} confirms.");
+        while (true)
+        {
+            await Task.Delay(1000).ConfigureAwait(false);
+
+            var current = TryGetAttempt(journal, record.AttemptId);
+            if (current != null &&
+                (current.Phase == UpdateAttemptPhase.Committed ||
+                 current.Status == DurableUpdateAttemptStatus.HealthyConfirmed))
+            {
+                await CommitAsync(journal, current).ConfigureAwait(false);
+                return;
+            }
+
+            if (child.HasExited)
+            {
+                // A clean exit (code 0) within the window counts as healthy for
+                // launcher-style apps; any other exit is a crash.
+                if (child.ExitCode == 0)
+                {
+                    if (!TryConfirm(journal, record.AttemptId))
+                        return; // Terminal race (rollback already started) — leave the scene alone.
+                    await CommitAsync(journal, TryGetAttempt(journal, record.AttemptId)!).ConfigureAwait(false);
+                }
+                else
+                {
+                    GeneralTracer.Warn($"UpdateStrategy: new version exited with code {child.ExitCode}; rolling back.");
+                    await RollBackAsync(journal, record).ConfigureAwait(false);
+                }
+                return;
+            }
+
+            current = TryGetAttempt(journal, record.AttemptId);
+            if (current != null && DateTime.UtcNow >= current.VerificationDeadline)
+            {
+                GeneralTracer.Warn("UpdateStrategy: verification deadline passed without a health confirmation; rolling back.");
+                await RollBackAsync(journal, record, stopRunningProcess: child).ConfigureAwait(false);
+                return;
+            }
+        }
+    }
+
+    /// <summary>Attempts the health confirmation; returns false when it was rejected.</summary>
+    private static bool TryConfirm(DurableUpdateAttemptStore journal, Guid attemptId)
+    {
+        try
+        {
+            return journal.MarkCommitted(attemptId);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: failed to confirm attempt {attemptId:N}: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>Removes the attempt artifacts, reports the success and exits the updater.</summary>
+    private async Task CommitAsync(DurableUpdateAttemptStore journal, DurableUpdateAttemptRecord record)
+    {
+        journal.CleanupAttemptArtifacts(record);
+        await SafeReportUpdateAppliedAsync(BuildUpdateContext()).ConfigureAwait(false);
+        await FlushReportsBeforeExitAsync().ConfigureAwait(false);
+        GeneralTracer.Info($"UpdateStrategy: attempt {record.AttemptId:N} committed.");
+        GeneralTracer.Dispose();
+        await GracefulExit.CurrentProcessAsync();
+    }
+
+    /// <summary>
+    /// Restores the pre-update snapshot (removing files the new version introduced), records
+    /// the failed-version marker so the bad version is not reinstalled, reports the failure
+    /// and launches the restored old version.
+    /// </summary>
+    private async Task RollBackAsync(DurableUpdateAttemptStore journal, DurableUpdateAttemptRecord record,
+        System.Diagnostics.Process? stopRunningProcess = null)
+    {
+        if (stopRunningProcess is { HasExited: false })
+        {
+            // The unhealthy new version must be stopped before its files are restored —
+            // loaded files block restoration on Windows and the process may keep writing.
+            GeneralTracer.Warn("UpdateStrategy: stopping the unhealthy new version before restoring.");
+            await GracefulExit.ShutdownAsync(stopRunningProcess).ConfigureAwait(false);
+            if (!stopRunningProcess.HasExited)
+            {
+                GeneralTracer.Error("UpdateStrategy: the unhealthy new version could not be stopped; preserving the snapshot for a later recovery.");
+                GeneralTracer.Dispose();
+                return;
+            }
+        }
+
+        DurableUpdateAttemptClaim claim;
+        try
+        {
+            claim = journal.ClaimRecovery(record.AttemptId, record.Fence);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: could not claim rollback for attempt {record.AttemptId:N}: {ex.Message}");
+            // Another process may already be rolling back; exit without touching files.
+            GeneralTracer.Dispose();
+            return;
+        }
+
+        try
+        {
+            SnapshotRestorer.RestoreExact(_configInfo!.InstallPath, record);
+            journal.MarkRolledBack(record.AttemptId, claim);
+            journal.CleanupAttemptArtifacts(record);
+            CaptureDiagnosticFailure("Verify", Download.Reporting.FailureCategory.Startup,
+                new InvalidOperationException("Startup verification failed; the update was rolled back."));
+            await SafeReportUpdateFailedAsync(BuildUpdateContext(),
+                new InvalidOperationException("Startup verification failed; the update was rolled back.")).ConfigureAwait(false);
+            GeneralTracer.Info($"UpdateStrategy: attempt {record.AttemptId:N} rolled back to the pre-update snapshot.");
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Error($"UpdateStrategy: rollback of attempt {record.AttemptId:N} failed; preserving the scene for manual recovery.", ex);
+            EventManager.Instance.Dispatch(this, new ExceptionEventArgs(ex, ex.Message)
+            {
+                RecordId = _configInfo?.UpdateVersions?.FirstOrDefault()?.RecordId ?? 0,
+                Category = Download.Reporting.FailureCategory.Rollback
+            });
+            GeneralTracer.Dispose();
+            return;
+        }
+
+        await FlushReportsBeforeExitAsync().ConfigureAwait(false);
+
+        if (_configInfo!.LaunchClientAfterUpdate)
+        {
+            // Launch the restored (old) version; StartAppAsync also exits this updater.
+            await SafeOnBeforeStartAppAsync(BuildUpdateContext()).ConfigureAwait(false);
+            if (_osStrategy is AbstractStrategy abs)
+                abs.LaunchAppName = _configInfo.MainAppName;
+            await _osStrategy!.StartAppAsync();
+        }
+        else
+        {
+            // The host controls the restart; this updater simply exits.
+            GeneralTracer.Info("UpdateStrategy: LaunchClientAfterUpdate=false; the restored old version is started by the host.");
+            GeneralTracer.Dispose();
+            await GracefulExit.CurrentProcessAsync();
+        }
+    }
+
+    /// <summary>
+    /// Drains the write-ahead report queue before the updater exits, so report sends
+    /// that failed during the flow (e.g. offline) get one more chance instead of
+    /// sitting in a queue nobody replays.
+    /// </summary>
+    private async Task FlushReportsBeforeExitAsync()
+    {
+        try
+        {
+            if (Reporter is Download.Reporting.OutboxUpdateReporter outbox)
+                await outbox.ReplayAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: report replay before exit failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Waits for the launching application to exit so its files are no longer locked.</summary>
+    /// <remarks>
+    /// Returns after the deadline regardless — the apply pipeline surfaces any lock error
+    /// and the failure path restores the snapshot.
+    /// </remarks>
+    private static async Task WaitForProcessExitAsync(int pid)
+    {
+        var deadline = DateTime.UtcNow + UpdateScheduler.LauncherExitWait;
+        GeneralTracer.Info($"UpdateStrategy: waiting for the launching process {pid} to exit.");
+        while (DateTime.UtcNow < deadline)
+        {
+            Process? process = null;
+            try
+            {
+                process = Process.GetProcessById(pid);
+            }
+            catch (ArgumentException)
+            {
+                break; // already exited
+            }
+            if (process == null || process.HasExited)
+            {
+                process?.Dispose();
+                break;
+            }
+            process.Dispose();
+            await Task.Delay(250).ConfigureAwait(false);
+        }
+        GeneralTracer.Info("UpdateStrategy: launcher wait finished; proceeding with the apply.");
+    }
+
+    private static void MarkAttemptFailed(DurableUpdateAttemptStore journal, DurableUpdateAttemptRecord record)
+    {
+        try
+        {
+            journal.MarkFailed(record.AttemptId);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: failed to mark attempt {record.AttemptId:N} as failed: {ex.Message}");
+        }
+    }
+
+    private static DurableUpdateAttemptRecord? TryGetAttempt(DurableUpdateAttemptStore journal, Guid attemptId)
+    {
+        try
+        {
+            return journal.GetAttempt(attemptId);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: failed to read attempt {attemptId:N}: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Persists a diagnostic bundle for one failure, when the host enabled diagnostic
+    /// upload. Never throws — diagnostics must not affect the update flow.
+    /// </summary>
+    private void CaptureDiagnosticFailure(string phase, Download.Reporting.FailureCategory? category, Exception? exception)
+    {
+        try
+        {
+            if (DiagnosticUploader == null) return;
+            DiagnosticUploader.Capture(new Diagnostics.DiagnosticFailureContext
+            {
+                Phase = phase,
+                Category = (int?)category,
+                RecordId = _configInfo?.UpdateVersions?.FirstOrDefault()?.RecordId,
+                RecordType = _configInfo?.ReportType,
+                ClientVersion = _configInfo?.ClientVersion ?? string.Empty,
+                TargetVersion = _configInfo?.LastVersion ?? string.Empty,
+                ExceptionType = exception?.GetType().Name,
+                Message = exception?.Message,
+            });
+        }
+        catch (Exception captureEx)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: diagnostic capture failed: {captureEx.Message}");
         }
     }
 
@@ -264,12 +615,6 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
 
     private async Task SafeReportUpdateAppliedAsync(Hooks.HookContext ctx)
     {
-        if (_configInfo?.DurableUpdateAttemptId.HasValue == true)
-        {
-            GeneralTracer.Info("UpdateStrategy: success report suppressed until application-owned readiness is confirmed.");
-            return;
-        }
-
         try
         {
             var recordId = _configInfo?.UpdateVersions?.FirstOrDefault()?.RecordId ?? 0;
@@ -282,19 +627,6 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
         {
             GeneralTracer.Warn($"Report UpdateApplied failed: {ex.Message}");
         }
-    }
-
-    private void EnsureDurableAttemptSupported()
-    {
-        if (!_configInfo!.DurableUpdateAttemptId.HasValue) return;
-        if (_configInfo.DurableUpdateAttemptId == Guid.Empty)
-            throw new InvalidOperationException("DurableUpdateAttemptId must be non-empty.");
-        if (!_configInfo.DisableLegacyRollback)
-            throw new InvalidOperationException("A durable update attempt must disable Core legacy rollback.");
-        if (!string.IsNullOrWhiteSpace(_configInfo.Bowl))
-            throw new InvalidOperationException("Durable update attempts cannot run with a configured Bowl process.");
-        if (_customOsStrategy != null)
-            throw new InvalidOperationException("Durable update attempts require the built-in OS strategy; custom strategies are not verified.");
     }
 
     private async Task SafeReportUpdateFailedAsync(Hooks.HookContext ctx, Exception error)

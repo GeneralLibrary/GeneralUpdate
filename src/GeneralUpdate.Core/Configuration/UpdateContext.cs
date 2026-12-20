@@ -66,7 +66,8 @@ public class UpdateContext : UpdateConfiguration
 
     /// <summary>
     ///     Whether to launch the client application after the update completes.
-    ///     Defaults to <c>true</c>. Set to <c>false</c> in silent mode to let the caller control the restart timing.
+    ///     Defaults to <c>true</c>. Set to <c>false</c> to let the caller control the restart timing
+    ///     (the update then verifies via the new version's next startup instead of a guardian).
     /// </summary>
     public bool LaunchClientAfterUpdate { get; set; } = true;
 
@@ -130,21 +131,6 @@ public class UpdateContext : UpdateConfiguration
     /// </summary>
     public string BackupDirectory { get; set; }
 
-    /// <summary>
-    /// Stable journal directory received by the update process for an opt-in durable attempt.
-    /// Empty when the legacy update path is in use.
-    /// </summary>
-    public string? AttemptJournalDirectory { get; set; }
-
-    /// <summary>SHA-256 identity of the bound durable snapshot manifest.</summary>
-    public string? SnapshotManifestHash { get; set; }
-
-    /// <summary>
-    /// When true, the in-process legacy rollback path must not compete with an external
-    /// recovery protocol. This does not enable or designate an external recovery owner.
-    /// </summary>
-    public bool DisableLegacyRollback { get; set; }
-
     // ──────────────────────────────
     //  Download/Update behavior options (injected from Option)
     // ──────────────────────────────
@@ -184,9 +170,28 @@ public class UpdateContext : UpdateConfiguration
     public bool VerifyChecksum { get; set; } = true;
 
     /// <summary>
+    ///     How long the updated application may take to confirm its health before the
+    ///     update is rolled back. Computed from <see cref="Option.StartupHealthTimeout" />.
+    /// </summary>
+    public TimeSpan StartupHealthTimeout { get; set; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    ///     RSA public key (XML format) used to verify update package signatures; null disables
+    ///     signature verification. Computed from <see cref="UpdateConfiguration.PackageSignaturePublicKey" />.
+    /// </summary>
+    public string? PackageSignaturePublicKey { get; set; }
+
+    /// <summary>
     ///     The diff/patch generation mode — serial (<see cref="Configuration.DiffMode.Serial" />) or parallel
     ///     (<see cref="Configuration.DiffMode.Parallel" />).
     ///     Computed from <see cref="Option.DiffMode" />, defaults to <see cref="Configuration.DiffMode.Serial" />.
     /// </summary>
     public DiffMode DiffMode { get; set; } = DiffMode.Serial;
+
+    /// <summary>
+    ///     Internal: when a journal-managed install is in progress, per-package success
+    ///     reports are suppressed — the attempt outcome is published only after the
+    ///     health confirmation (committed) or rollback (failure) concludes.
+    /// </summary>
+    internal bool SuppressPackageSuccessReports { get; set; }
 }

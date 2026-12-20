@@ -26,12 +26,12 @@ namespace GeneralUpdate.Core.Strategy;
 ///        then releases the tracer and gracefully exits the current updater process.</item>
 /// </list>
 /// </para>
-/// <para>
-/// Unlike the Windows strategy, the Linux strategy does not include Bowl helper process launch logic.
-/// The patching feature is controlled by the <c>PatchEnabled</c> configuration.
-/// </para>
-/// </remarks>
-public class LinuxStrategy : AbstractStrategy
+    /// <para>
+    /// Unlike the Windows strategy, the Linux strategy has no extra helper-process launch logic.
+    /// The patching feature is controlled by the <c>PatchEnabled</c> configuration.
+    /// </para>
+    /// </remarks>
+    public class LinuxStrategy : AbstractStrategy
 {
     /// <summary>
     /// Creates the pipeline context containing target version information and patch path.
@@ -94,7 +94,6 @@ public class LinuxStrategy : AbstractStrategy
     ///   <item>Calls <c>GracefulExit.CurrentProcessAsync()</c> to gracefully terminate the updater process.</item>
     /// </list>
     /// <para>
-    /// Note: The Linux strategy does not support the Bowl helper process when starting the application.
     /// Any exception is caught and dispatched as an <c>ExceptionEventArgs</c> event via <c>EventManager</c>.
     /// </para>
     /// </remarks>

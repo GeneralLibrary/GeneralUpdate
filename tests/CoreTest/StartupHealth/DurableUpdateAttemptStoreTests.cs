@@ -10,9 +10,7 @@ using GeneralUpdate.Core.Download.Models;
 using GeneralUpdate.Core.Download.Reporting;
 using GeneralUpdate.Core.Event;
 using GeneralUpdate.Core.FileSystem;
-using GeneralUpdate.Core.JsonContext;
 using GeneralUpdate.Core.Ipc;
-using GeneralUpdate.Core.Pipeline;
 using GeneralUpdate.Core.StartupHealth;
 using GeneralUpdate.Core.Strategy;
 using Moq;
@@ -26,47 +24,120 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "durable-update-attempt-" + Guid.NewGuid().ToString("N"));
 
     [Fact]
-    public void Attempt_metadata_is_opt_in_and_round_trips_through_the_process_contract()
+    public void Attempt_phases_round_trip_through_the_journal()
     {
-        var legacyRequest = new UpdateRequest();
-        Assert.Null(legacyRequest.DurableUpdateAttemptId);
-        var legacyContract = new ProcessContract();
-        Assert.Null(legacyContract.DurableUpdateAttemptId);
-        Assert.Null(legacyContract.SnapshotManifestHash);
-        Assert.Null(legacyContract.AttemptJournalDirectory);
-        Assert.False(legacyContract.DisableLegacyRollback);
+        var installPath = Path.Combine(_root, "install");
+        Directory.CreateDirectory(installPath);
+        var store = new DurableUpdateAttemptStore(installPath);
 
-        Directory.CreateDirectory(_root);
+        var attemptId = store.BeginAttempt();
+        Assert.Equal(UpdateAttemptPhase.NotStarted, store.GetAttempt(attemptId).Phase);
+
+        var packageDirectory = Path.Combine(installPath, "packages", attemptId.ToString("N"));
+        Directory.CreateDirectory(packageDirectory);
+        store.MarkDownloading(attemptId, "2.0.0", packageDirectory, isForcibly: true);
+        var downloading = store.GetAttempt(attemptId);
+        Assert.Equal(UpdateAttemptPhase.Downloading, downloading.Phase);
+        Assert.Equal("2.0.0", downloading.TargetVersion);
+        Assert.Equal(packageDirectory, downloading.PackageDirectory);
+        Assert.True(downloading.IsForcibly);
+
+        var snapshotPath = BindSnapshot(installPath, store, attemptId);
+        store.MarkReady(attemptId);
+        Assert.Equal(UpdateAttemptPhase.Ready, store.GetAttempt(attemptId).Phase);
+
+        Assert.True(store.ClaimInstalling(attemptId, launcherPid: 4242));
+        var installing = store.GetAttempt(attemptId);
+        Assert.Equal(UpdateAttemptPhase.Installing, installing.Phase);
+        Assert.Equal(4242, installing.LauncherPid);
+
+        store.MarkVerifying(attemptId, TimeSpan.FromSeconds(120), null);
+        var verifying = store.GetAttempt(attemptId);
+        Assert.Equal(UpdateAttemptPhase.Verifying, verifying.Phase);
+        Assert.True(verifying.VerificationDeadline > DateTime.UtcNow.AddSeconds(100));
+
+        Assert.True(store.MarkCommitted(attemptId));
+        Assert.Equal(UpdateAttemptPhase.Committed, store.GetAttempt(attemptId).Phase);
+        Assert.Equal(DurableUpdateAttemptStatus.HealthyConfirmed, store.GetAttempt(attemptId).Status);
+        Assert.False(store.MarkCommitted(attemptId));
+    }
+
+    [Fact]
+    public void Ready_to_installing_claim_is_single_flight()
+    {
+        var installPath = Path.Combine(_root, "install");
+        Directory.CreateDirectory(installPath);
         var attemptId = Guid.NewGuid();
-        var source = new UpdateContext
-        {
-            MainAppName = "App.exe",
-            InstallPath = _root,
-            ClientVersion = "1.0.0",
-            LastVersion = "2.0.0",
-            AppSecretKey = "test-key",
-            BackupDirectory = Path.Combine(_root, ".backups", "backup-test-" + attemptId.ToString("N")),
-            TempPath = _root,
-            Encoding = Encoding.UTF8,
-            Format = Format.Zip,
-            DurableUpdateAttemptId = attemptId,
-            SnapshotManifestHash = new string('A', 64)
-        };
+        var store = CreateReadyAttempt(installPath, out attemptId);
 
-        var contract = ConfigurationMapper.MapToProcessContract(
-            source, new List<VersionEntry> { new() { Version = "2.0.0" } },
-            new List<string>(), new List<string>(), new List<string>());
-        var json = JsonSerializer.Serialize(contract, ProcessContractJsonContext.Default.ProcessContract);
-        var reopened = JsonSerializer.Deserialize(json, ProcessContractJsonContext.Default.ProcessContract)!;
+        Assert.True(store.ClaimInstalling(attemptId, launcherPid: 1));
+        Assert.False(store.ClaimInstalling(attemptId, launcherPid: 2));
+        Assert.Equal(1, store.GetAttempt(attemptId).LauncherPid);
+    }
 
-        Assert.Equal(attemptId, reopened.DurableUpdateAttemptId);
-        Assert.Equal(source.SnapshotManifestHash, reopened.SnapshotManifestHash);
-        Assert.Equal(DurableUpdateAttemptStore.GetDirectory(_root), reopened.AttemptJournalDirectory);
-        Assert.True(reopened.DisableLegacyRollback);
-        Assert.Equal(attemptId, ConfigurationMapper.MapToUpdateContext(new UpdateRequest
-        {
-            DurableUpdateAttemptId = attemptId
-        }).DurableUpdateAttemptId);
+    [Fact]
+    public void Verifying_attempt_rolls_back_under_its_recovery_claim()
+    {
+        var installPath = Path.Combine(_root, "install");
+        Directory.CreateDirectory(installPath);
+        var attemptId = Guid.NewGuid();
+        var store = CreateVerifyingAttempt(installPath, out attemptId);
+        Assert.Equal(UpdateAttemptPhase.Verifying, store.GetAttempt(attemptId).Phase);
+
+        var claim = store.ClaimRecovery(attemptId, expectedFence: 0);
+        store.MarkRolledBack(attemptId, claim);
+        var record = store.GetAttempt(attemptId);
+        Assert.Equal(UpdateAttemptPhase.RolledBack, record.Phase);
+        Assert.Equal(DurableUpdateAttemptStatus.RecoveryCompleted, record.Status);
+    }
+
+    [Fact]
+    public void Marked_failed_attempts_keep_their_snapshot_for_manual_recovery()
+    {
+        var installPath = Path.Combine(_root, "install");
+        Directory.CreateDirectory(installPath);
+        var attemptId = Guid.NewGuid();
+        var store = CreateInstallingAttempt(installPath, out attemptId);
+
+        store.MarkFailed(attemptId);
+        var record = store.GetAttempt(attemptId);
+        Assert.Equal(UpdateAttemptPhase.Failed, record.Phase);
+        Assert.Equal(DurableUpdateAttemptStatus.SnapshotBound, record.Status);
+        Assert.True(Directory.Exists(record.SnapshotPath));
+    }
+
+    [Fact]
+    public void FindActiveAttempt_returns_the_only_active_record()
+    {
+        var installPath = Path.Combine(_root, "install");
+        Directory.CreateDirectory(installPath);
+        var attemptId = Guid.NewGuid();
+        var store = CreateVerifyingAttempt(installPath, out attemptId);
+
+        var active = store.FindActiveAttempt();
+        Assert.NotNull(active);
+        Assert.Equal(attemptId, active.AttemptId);
+        Assert.Equal(UpdateAttemptPhase.Verifying, active.Phase);
+
+        store.MarkCommitted(attemptId);
+        Assert.Null(store.FindActiveAttempt());
+    }
+
+    [Fact]
+    public void CleanupAttemptArtifacts_removes_snapshot_packages_and_manifests()
+    {
+        var installPath = Path.Combine(_root, "install");
+        Directory.CreateDirectory(installPath);
+        var attemptId = Guid.NewGuid();
+        var store = CreateVerifyingAttempt(installPath, out attemptId);
+
+        var record = store.GetAttempt(attemptId);
+        store.CleanupAttemptArtifacts(record);
+
+        Assert.False(Directory.Exists(record.SnapshotPath));
+        Assert.False(Directory.Exists(record.PackageDirectory));
+        Assert.False(File.Exists(DurableUpdateSnapshotManifest.ManifestPath(installPath, attemptId)));
+        Assert.False(File.Exists(PostInstallPathsManifest.PathFor(installPath, attemptId)));
     }
 
     [Fact]
@@ -115,9 +186,8 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
     [Fact]
     public void Attempt_specific_backup_never_deletes_an_existing_destination()
     {
-        var sourcePath = Path.Combine(_root, "source");
+        var sourcePath = CreateSource();
         var snapshotPath = Path.Combine(_root, ".backups", "backup-unique-attempt");
-        Directory.CreateDirectory(sourcePath);
         Directory.CreateDirectory(snapshotPath);
         File.WriteAllText(Path.Combine(sourcePath, "file.txt"), "new");
         File.WriteAllText(Path.Combine(snapshotPath, "file.txt"), "existing");
@@ -170,12 +240,39 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task Client_strategy_creates_and_binds_the_backup_used_by_its_update_workflow()
+    public void Legacy_update_strategy_keeps_its_success_report()
     {
-        var installPath = Path.Combine(_root, "install");
+        var reports = new List<UpdateReport>();
+        var reporter = new Mock<IUpdateReporter>();
+        reporter.Setup(r => r.ReportAsync(It.IsAny<UpdateReport>(), It.IsAny<CancellationToken>()))
+            .Callback<UpdateReport, CancellationToken>((report, _) => reports.Add(report))
+            .Returns(Task.CompletedTask);
+        var strategy = new UpdateStrategy { Reporter = reporter.Object };
+        strategy.Create(new UpdateContext
+        {
+            InstallPath = _root,
+            UpdateVersions = new List<VersionEntry>(),
+            LaunchClientAfterUpdate = false
+        });
+
+        try
+        {
+            strategy.ExecuteAsync().GetAwaiter().GetResult();
+
+            Assert.Contains(reports, report => report.Status == (int)UpdateStatus.Success);
+        }
+        finally
+        {
+            EventManager.Instance.Clear();
+        }
+    }
+
+    [Fact]
+    public async Task Client_update_flow_drives_the_journal_to_ready()
+    {
+        var installPath = Path.Combine(_root, "install-flow");
         Directory.CreateDirectory(installPath);
         File.WriteAllText(Path.Combine(installPath, "app-state.txt"), "before-update");
-        var attemptId = Guid.NewGuid();
         var packageFixture = Path.Combine(_root, "client-package.zip");
         using (var archive = ZipFile.Open(packageFixture, ZipArchiveMode.Create))
         using (var writer = new StreamWriter(archive.CreateEntry("updated.txt").Open()))
@@ -186,31 +283,28 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
         var asset = new DownloadAsset("client", "https://example.test/client.zip",
             new FileInfo(packageFixture).Length, Convert.ToHexString(packageHash), "2.0.0",
             AppType: (int)AppType.Client, PackageType: (int)PackageType.Full);
-        var chain = new DownloadAsset("chain", "https://example.test/chain.zip",
-            asset.Size, null, "2.0.0", AppType: (int)AppType.Client, PackageType: (int)PackageType.Chain);
         var source = new Mock<IDownloadSource>();
         source.Setup(s => s.ListAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new DownloadSourceResult { Assets = new[] { chain, asset }, HasMainUpdate = true });
+            .ReturnsAsync(new DownloadSourceResult
+            {
+                Assets = new[] { asset },
+                HasMainUpdate = true
+            });
         var executor = new Mock<IDownloadExecutor>();
         executor.Setup(e => e.ExecuteAsync(It.IsAny<DownloadAsset>(), It.IsAny<string>(),
                 It.IsAny<IProgress<DownloadProgress>>(), It.IsAny<CancellationToken>()))
-            .Returns((DownloadAsset download, string path, IProgress<DownloadProgress>? _, CancellationToken _) =>
+            .Returns((DownloadAsset download, string path,
+                IProgress<DownloadProgress>? _, CancellationToken _) =>
             {
                 File.Copy(packageFixture, path, overwrite: true);
                 return Task.FromResult(new DownloadResult(download, path,
                     new FileInfo(path).Length, TimeSpan.Zero, 0, true, null));
             });
-        var reports = new List<UpdateReport>();
-        var reporter = new Mock<IUpdateReporter>();
-        reporter.Setup(r => r.ReportAsync(It.IsAny<UpdateReport>(), It.IsAny<CancellationToken>()))
-            .Callback<UpdateReport, CancellationToken>((report, _) => reports.Add(report))
-            .Returns(Task.CompletedTask);
 
         var strategy = new ClientStrategy
         {
             DownloadSource = source.Object,
-            LaunchAfterPrepare = false,
-            Reporter = reporter.Object,
+            Reporter = new Mock<IUpdateReporter>().Object,
             ProcessContractProvider = new EncryptedFileProcessContractProvider(
                 Path.Combine(_root, "GeneralUpdate", "ipc"))
         };
@@ -223,181 +317,21 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
             MainAppName = "App.exe",
             InstallPath = installPath,
             Encoding = Encoding.UTF8,
-            DurableUpdateAttemptId = attemptId
-        });
-
-        try
-        {
-            await strategy.ExecuteAsync();
-            Assert.True(strategy.HasPreparedClientUpdate,
-                $"Client update was not prepared. Reports: {string.Join(",", reports.Select(report => report.Status))}");
-            var attempt = new DurableUpdateAttemptStore(installPath).GetAttempt(attemptId);
-            Assert.Equal(DurableUpdateAttemptStatus.SnapshotBound, attempt.Status);
-            Assert.NotNull(attempt.SnapshotPath);
-            Assert.Contains(attemptId.ToString("N"), Path.GetFileName(attempt.SnapshotPath));
-            Assert.NotNull(attempt.SnapshotManifestHash);
-            Assert.Equal("before-update", File.ReadAllText(Path.Combine(attempt.SnapshotPath, "app-state.txt")));
-            Assert.DoesNotContain(reports, report => report.Status == (int)UpdateStatus.Success);
-
-            var childStart = CreateProbeStart("attempt-apply");
-            ConfigureProbeTemp(childStart, _root);
-            childStart.EnvironmentVariables[DurableUpdateAttemptStore.RequiredAttemptIdEnvironmentVariable] =
-                attemptId.ToString("D");
-            using var child = Process.Start(childStart) ?? throw new InvalidOperationException("Failed to start update child.");
-            var appliedOutput = Finish(child).Split('|');
-            Assert.Equal(attemptId.ToString("D"), appliedOutput[0]);
-            Assert.DoesNotContain((int)UpdateStatus.Success, appliedOutput[1]
-                .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse));
-            var appliedFile = Path.Combine(installPath, "updated.txt");
-            Assert.True(File.Exists(appliedFile), $"Child output: {string.Join("|", appliedOutput)}");
-            Assert.Equal("child-applied", File.ReadAllText(appliedFile));
-        }
-        finally
-        {
-            EventManager.Instance.Clear();
-        }
-    }
-
-    [Fact]
-    public async Task Durable_client_update_rejects_bowl_before_backup_and_preserves_failure_reporting()
-    {
-        var installPath = Path.Combine(_root, "install-with-bowl");
-        Directory.CreateDirectory(installPath);
-        var reports = new List<UpdateReport>();
-        var reporter = new Mock<IUpdateReporter>();
-        reporter.Setup(r => r.ReportAsync(It.IsAny<UpdateReport>(), It.IsAny<CancellationToken>()))
-            .Callback<UpdateReport, CancellationToken>((report, _) => reports.Add(report))
-            .Returns(Task.CompletedTask);
-
-        var strategy = new ClientStrategy { Reporter = reporter.Object };
-        strategy.Create(new UpdateContext
-        {
-            InstallPath = installPath,
-            UpdateUrl = "https://example.test/update",
-            AppSecretKey = "test-key",
-            DurableUpdateAttemptId = Guid.NewGuid(),
-            Bowl = "Bowl.exe"
-        });
-
-        try
-        {
-            await strategy.ExecuteAsync();
-            Assert.False(Directory.Exists(DurableUpdateAttemptStore.GetDirectory(installPath)));
-            Assert.DoesNotContain(Directory.Exists(Path.Combine(installPath, StorageManager.BackupRootDirectory))
-                ? Directory.GetDirectories(Path.Combine(installPath, StorageManager.BackupRootDirectory))
-                : Array.Empty<string>(), path => Path.GetFileName(path).StartsWith("backup-", StringComparison.Ordinal));
-            Assert.Contains(reports, report => report.Status == (int)UpdateStatus.Failure);
-            Assert.DoesNotContain(reports, report => report.Status == (int)UpdateStatus.Success);
-        }
-        finally
-        {
-            EventManager.Instance.Clear();
-        }
-    }
-
-    [Fact]
-    public async Task Durable_pipeline_suppresses_success_for_each_package_role_but_keeps_failure_reports()
-    {
-        var tempPath = Path.Combine(_root, "packages");
-        Directory.CreateDirectory(tempPath);
-        var reports = new List<UpdateReport>();
-        var reporter = new Mock<IUpdateReporter>();
-        reporter.Setup(r => r.ReportAsync(It.IsAny<UpdateReport>(), It.IsAny<CancellationToken>()))
-            .Callback<UpdateReport, CancellationToken>((report, _) => reports.Add(report))
-            .Returns(Task.CompletedTask);
-        var strategy = new ReportOnlyStrategy { Reporter = reporter.Object };
-        strategy.Create(new UpdateContext
-        {
-            InstallPath = _root,
-            TempPath = tempPath,
-            Format = Format.Zip,
-            Encoding = Encoding.UTF8,
-            DurableUpdateAttemptId = Guid.NewGuid(),
-            DisableLegacyRollback = true,
-            UpdateVersions = new List<VersionEntry>
-            {
-                new() { Name = "client-full", Version = "2.0.0", AppType = (int)AppType.Client, PackageType = (int)PackageType.Full },
-                new() { Name = "upgrade-chain", Version = "2.0.0", AppType = (int)AppType.Upgrade, PackageType = (int)PackageType.Chain },
-                new() { Name = "client-failure", Version = "2.0.0", AppType = (int)AppType.Client, PackageType = (int)PackageType.Full }
-            }
-        });
-
-        try
-        {
-            await strategy.ExecuteAsync();
-            Assert.DoesNotContain(reports, report => report.Status == (int)UpdateStatus.Success);
-            Assert.Contains(reports, report => report.Status == (int)UpdateStatus.Failure);
-        }
-        finally
-        {
-            EventManager.Instance.Clear();
-        }
-    }
-
-    [Fact]
-    public async Task Durable_update_strategy_suppresses_its_post_apply_success_report()
-    {
-        var reports = new List<UpdateReport>();
-        var reporter = new Mock<IUpdateReporter>();
-        reporter.Setup(r => r.ReportAsync(It.IsAny<UpdateReport>(), It.IsAny<CancellationToken>()))
-            .Callback<UpdateReport, CancellationToken>((report, _) => reports.Add(report))
-            .Returns(Task.CompletedTask);
-        var strategy = new UpdateStrategy { Reporter = reporter.Object };
-        strategy.Create(new UpdateContext
-        {
-            InstallPath = _root,
-            DurableUpdateAttemptId = Guid.NewGuid(),
-            DisableLegacyRollback = true,
-            UpdateVersions = new List<VersionEntry>(),
             LaunchClientAfterUpdate = false
         });
 
-        await strategy.ExecuteAsync();
-
-        Assert.DoesNotContain(reports, report => report.Status == (int)UpdateStatus.Success);
-    }
-
-    [Fact]
-    public async Task Legacy_update_strategy_keeps_its_success_report()
-    {
-        var reports = new List<UpdateReport>();
-        var reporter = new Mock<IUpdateReporter>();
-        reporter.Setup(r => r.ReportAsync(It.IsAny<UpdateReport>(), It.IsAny<CancellationToken>()))
-            .Callback<UpdateReport, CancellationToken>((report, _) => reports.Add(report))
-            .Returns(Task.CompletedTask);
-        var strategy = new UpdateStrategy { Reporter = reporter.Object };
-        strategy.Create(new UpdateContext
-        {
-            InstallPath = _root,
-            UpdateVersions = new List<VersionEntry>(),
-            LaunchClientAfterUpdate = false
-        });
-
-        await strategy.ExecuteAsync();
-
-        Assert.Contains(reports, report => report.Status == (int)UpdateStatus.Success);
-    }
-
-    [Fact]
-    public async Task Durable_client_update_rejects_custom_strategy_before_backup()
-    {
-        var installPath = Path.Combine(_root, "install-with-custom");
-        Directory.CreateDirectory(installPath);
-        var strategy = new ClientStrategy();
-        strategy.SetOsStrategy(Mock.Of<IStrategy>());
-        strategy.Create(new UpdateContext
-        {
-            InstallPath = installPath,
-            UpdateUrl = "https://example.test/update",
-            AppSecretKey = "test-key",
-            DurableUpdateAttemptId = Guid.NewGuid()
-        });
-
         try
         {
             await strategy.ExecuteAsync();
-            Assert.False(Directory.Exists(DurableUpdateAttemptStore.GetDirectory(installPath)));
-            Assert.False(Directory.Exists(Path.Combine(installPath, StorageManager.BackupRootDirectory)));
+
+            Assert.True(strategy.HasPreparedClientUpdate, "Client update was not prepared.");
+            var record = new DurableUpdateAttemptStore(installPath).FindActiveAttempt();
+            Assert.NotNull(record);
+            Assert.Equal(UpdateAttemptPhase.Ready, record.Phase);
+            Assert.Equal("2.0.0", record.TargetVersion);
+            Assert.True(Directory.Exists(record.PackageDirectory));
+            Assert.True(Directory.Exists(record.SnapshotPath));
+            Assert.Equal("before-update", File.ReadAllText(Path.Combine(record.SnapshotPath!, "app-state.txt")));
         }
         finally
         {
@@ -406,97 +340,94 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
     }
 
     [Fact]
-    public void Child_process_requires_the_matching_attempt_contract_and_rejects_missing_or_corrupt_ipc()
+    public void A_killed_writer_can_be_reopened_by_a_new_process_with_the_exact_snapshot_path()
     {
-        var installPath = Path.Combine(_root, "install-ipc");
-        var sourcePath = Path.Combine(_root, "source-ipc");
-        var tempRoot = Path.Combine(_root, "ipc-temp");
-        var ipcDirectory = Path.Combine(tempRoot, "GeneralUpdate", "ipc");
-        Directory.CreateDirectory(installPath);
-        Directory.CreateDirectory(sourcePath);
-        Directory.CreateDirectory(ipcDirectory);
-        File.WriteAllText(Path.Combine(sourcePath, "file.txt"), "snapshot");
-        using (var archive = ZipFile.Open(Path.Combine(_root, "package.zip"), ZipArchiveMode.Create))
-        using (var writer = new StreamWriter(archive.CreateEntry("updated.txt").Open()))
-            writer.Write("applied-in-child");
+        var installPath = Path.Combine(_root, "install");
+        var sourcePath = CreateSource();
+        var attemptId = Guid.NewGuid();
+        var readyPath = Path.Combine(_root, "ready");
+        using var writer = StartProbe("attempt-bind-hold", installPath, attemptId.ToString(), sourcePath, readyPath);
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => File.Exists(readyPath) || writer.HasExited, TimeSpan.FromSeconds(15)));
+            Assert.True(File.Exists(readyPath), "The writer exited before binding its snapshot.");
+            writer.Kill();
+            Assert.True(writer.WaitForExit(15000));
+
+            var output = RunProbe("attempt-read", installPath, attemptId.ToString());
+            var fields = output.Split('|');
+            Assert.Equal(nameof(DurableUpdateAttemptStatus.SnapshotBound), fields[0]);
+            Assert.True(Directory.Exists(fields[1]));
+            Assert.Equal("snapshot", File.ReadAllText(Path.Combine(fields[1], "file.txt")));
+            Assert.Equal("0", fields[2]);
+        }
+        finally
+        {
+            if (!writer.HasExited) { writer.Kill(); writer.WaitForExit(); }
+        }
+    }
+
+    [Fact]
+    public void Missing_or_corrupt_snapshot_state_fails_closed_without_latest_backup_fallback()
+    {
+        var installPath = Path.Combine(_root, "install");
+        var sourcePath = CreateSource();
+
         var store = CreateBoundAttempt(installPath, sourcePath, out var attemptId);
-        var contract = CreateAttemptContract(installPath, attemptId, store.GetAttempt(attemptId).SnapshotPath!);
-        var provider = new EncryptedFileProcessContractProvider(ipcDirectory);
-        var ipcPath = EncryptedFileProcessContractProvider.GetDefaultFilePath(ipcDirectory);
+        var exactPath = store.GetAttempt(attemptId).SnapshotPath!;
+        Directory.Delete(exactPath, true);
+        Assert.Throws<DirectoryNotFoundException>(() => store.ClaimRecovery(attemptId, 0));
+        Assert.Equal(DurableUpdateAttemptStatus.SnapshotBound, store.GetAttempt(attemptId).Status);
 
-        provider.Send(contract);
-        var validStart = CreateProbeStart("attempt-apply");
-        ConfigureProbeTemp(validStart, tempRoot);
-        using (var child = new ProcessStartStrategy().Launch(validStart, attemptId))
-        {
-            var appliedOutput = Finish(child).Split('|');
-            Assert.Equal(attemptId.ToString("D"), appliedOutput[0]);
-            Assert.DoesNotContain((int)UpdateStatus.Success, appliedOutput[1]
-                .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse));
-            Assert.Equal("applied-in-child", File.ReadAllText(Path.Combine(installPath, "updated.txt")));
-        }
+        var another = Guid.NewGuid();
+        store.Begin(another);
+        var missing = Path.Combine(installPath, StorageManager.BackupRootDirectory, "backup-missing-" + another.ToString("N"));
+        store.ReserveSnapshot(another, missing);
+        Assert.Throws<DirectoryNotFoundException>(() => store.BindSnapshot(another, missing));
 
-        File.Delete(ipcPath);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
+        var statePath = Path.Combine(DurableUpdateAttemptStore.GetDirectory(installPath), attemptId.ToString("N") + ".state");
+        File.WriteAllBytes(statePath, new byte[] { 0 });
+        Assert.Throws<InvalidDataException>(() => StorageManager.CleanBackup(installPath, keepVersions: 0));
+    }
 
-        File.WriteAllBytes(ipcPath, new byte[] { 1, 2, 3, 4 });
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
+    [Fact]
+    public void Legacy_v1_bound_snapshot_is_still_pinned_but_cannot_be_promoted_or_verified()
+    {
+        var installPath = Path.Combine(_root, "legacy-install");
+        var snapshotPath = Path.Combine(installPath, StorageManager.BackupRootDirectory, "backup-legacy-attempt");
+        Directory.CreateDirectory(snapshotPath);
+        File.WriteAllText(Path.Combine(snapshotPath, "file.txt"), "legacy");
+        var attemptId = Guid.NewGuid();
+        WriteLegacyBoundAttempt(installPath, attemptId, snapshotPath);
+        var store = new DurableUpdateAttemptStore(installPath);
 
-        provider.Send(contract);
-        var snapshotPath = store.GetAttempt(attemptId).SnapshotPath!;
-        var snapshotFile = Path.Combine(snapshotPath, "file.txt");
-        File.WriteAllText(snapshotFile, "SNAPSHOT");
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
-        File.WriteAllText(snapshotFile, "snapshot");
-        File.Delete(snapshotFile);
-        provider.Send(contract);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
-        File.WriteAllText(snapshotFile, "snapshot");
-        File.WriteAllText(Path.Combine(snapshotPath, "unexpected.txt"), "extra");
-        provider.Send(contract);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
-        File.Delete(Path.Combine(snapshotPath, "unexpected.txt"));
+        var record = store.GetAttempt(attemptId);
+        Assert.Equal(DurableUpdateAttemptStatus.SnapshotBound, record.Status);
+        Assert.Equal(UpdateAttemptPhase.NotStarted, record.Phase);
+        Assert.Null(record.SnapshotManifestHash);
+        Assert.Throws<InvalidDataException>(() =>
+            store.VerifySnapshotContent(attemptId, snapshotPath, new string('A', 64)));
+        Assert.Throws<InvalidDataException>(() => store.ClaimRecovery(attemptId, 0));
 
-        var manifestPath = DurableUpdateAttemptStore.GetSnapshotManifestPath(installPath, attemptId);
-        var manifest = File.ReadAllBytes(manifestPath);
-        File.WriteAllBytes(manifestPath, new byte[] { 0, 1, 2, 3 });
-        provider.Send(contract);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
-        File.WriteAllBytes(manifestPath, manifest);
+        StorageManager.CleanBackup(installPath, keepVersions: 0);
 
-        contract.SnapshotManifestHash = new string('0', 64);
-        provider.Send(contract);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
-        contract.SnapshotManifestHash = null;
-        provider.Send(contract);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
-        contract.SnapshotManifestHash = store.GetAttempt(attemptId).SnapshotManifestHash;
-
-        contract.DurableUpdateAttemptId = Guid.NewGuid();
-        provider.Send(contract);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
-
-        contract.DurableUpdateAttemptId = attemptId;
-        contract.Bowl = "Bowl.exe";
-        provider.Send(contract);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
+        Assert.True(Directory.Exists(snapshotPath));
+        Assert.Null(store.GetAttempt(attemptId).SnapshotManifestHash);
     }
 
     [Fact]
     public async Task Child_apply_failure_survives_restart_and_replays_exact_ordered_event_over_http()
     {
         var installPath = Path.Combine(_root, "install-ordered");
-        var sourcePath = Path.Combine(_root, "source-ordered");
+        var sourcePath = CreateSource();
         var tempRoot = Path.Combine(_root, "ipc-ordered");
         var ipcDirectory = Path.Combine(tempRoot, "GeneralUpdate", "ipc");
         var queue = Path.Combine(_root, "queue");
         Directory.CreateDirectory(installPath);
-        Directory.CreateDirectory(sourcePath);
         Directory.CreateDirectory(ipcDirectory);
-        File.WriteAllText(Path.Combine(sourcePath, "file.txt"), "snapshot");
         File.WriteAllText(Path.Combine(_root, "package.zip"), "invalid archive");
         var store = CreateBoundAttempt(installPath, sourcePath, out var attemptId);
-        var contract = CreateAttemptContract(installPath, attemptId, store.GetAttempt(attemptId).SnapshotPath!);
+        var contract = CreateContract(installPath, store.GetAttempt(attemptId).SnapshotPath!);
         contract.UpdateVersions[0].RecordId = 303;
         contract.ReportType = 2;
         new EncryptedFileProcessContractProvider(ipcDirectory).Send(contract);
@@ -526,7 +457,6 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
         var firstResponse = RespondAsync(503);
         var start = CreateProbeStart("attempt-apply-ordered", queue, url);
         ConfigureProbeTemp(start, tempRoot);
-        start.EnvironmentVariables[DurableUpdateAttemptStore.RequiredAttemptIdEnvironmentVariable] = attemptId.ToString("D");
         string failedDelivery;
         using (var child = Process.Start(start)!)
         try
@@ -576,7 +506,6 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
         Assert.Equal(2, report.GetProperty("type").GetInt32());
         Assert.Equal((int)UpdateStatus.Failure, report.GetProperty("status").GetInt32());
         Assert.Equal((int)FailureCategory.Extract, report.GetProperty("category").GetInt32());
-        Assert.Equal("Extract", report.GetProperty("phase").GetString());
         Assert.Equal(1, report.GetProperty("sequence").GetInt64());
         Assert.NotEqual(Guid.Empty, report.GetProperty("eventId").GetGuid());
         using var reopened = new SqliteConnection($"Data Source={Path.Combine(queue, "ordered-reports.db")};Mode=ReadOnly;Pooling=False");
@@ -590,10 +519,8 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
     public void Competing_process_claims_are_fenced_and_stale_claim_cannot_complete()
     {
         var installPath = Path.Combine(_root, "install");
-        var sourcePath = Path.Combine(_root, "source");
+        var sourcePath = CreateSource();
         Directory.CreateDirectory(installPath);
-        Directory.CreateDirectory(sourcePath);
-        File.WriteAllText(Path.Combine(sourcePath, "file.txt"), "data");
         var store = CreateBoundAttempt(installPath, sourcePath, out var attemptId);
 
         using var first = StartProbe("attempt-claim", installPath, attemptId.ToString(), "0");
@@ -613,145 +540,103 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
     }
 
     [Fact]
-    public void A_killed_writer_can_be_reopened_by_a_new_process_with_the_exact_snapshot_path()
+    public void Launched_updater_rolls_back_a_verifying_attempt_end_to_end()
     {
-        var installPath = Path.Combine(_root, "install");
-        var sourcePath = Path.Combine(_root, "source");
+        var installPath = Path.Combine(_root, "install-rollback");
+        var tempRoot = Path.Combine(_root, "ipc-rollback");
+        var ipcDirectory = Path.Combine(tempRoot, "GeneralUpdate", "ipc");
         Directory.CreateDirectory(installPath);
-        Directory.CreateDirectory(sourcePath);
-        File.WriteAllText(Path.Combine(sourcePath, "file.txt"), "durable");
+        Directory.CreateDirectory(ipcDirectory);
+        File.WriteAllText(Path.Combine(installPath, "app-state.txt"), "before-update");
+
         var attemptId = Guid.NewGuid();
-        var readyPath = Path.Combine(_root, "ready");
-        using var writer = StartProbe("attempt-bind-hold", installPath, attemptId.ToString(), sourcePath, readyPath);
-        try
-        {
-            Assert.True(SpinWait.SpinUntil(() => File.Exists(readyPath) || writer.HasExited, TimeSpan.FromSeconds(15)));
-            Assert.True(File.Exists(readyPath), "The writer exited before binding its snapshot.");
-            writer.Kill();
-            Assert.True(writer.WaitForExit(15000));
-
-            var output = RunProbe("attempt-read", installPath, attemptId.ToString());
-            var fields = output.Split('|');
-            Assert.Equal(nameof(DurableUpdateAttemptStatus.SnapshotBound), fields[0]);
-            Assert.True(Directory.Exists(fields[1]));
-            Assert.Equal("durable", File.ReadAllText(Path.Combine(fields[1], "file.txt")));
-            Assert.Equal("0", fields[2]);
-        }
-        finally
-        {
-            if (!writer.HasExited) { writer.Kill(); writer.WaitForExit(); }
-        }
-    }
-
-    [Fact]
-    public void Missing_or_corrupt_snapshot_state_fails_closed_without_latest_backup_fallback()
-    {
-        var installPath = Path.Combine(_root, "install");
-        var sourcePath = Path.Combine(_root, "source");
-        Directory.CreateDirectory(installPath);
-        Directory.CreateDirectory(sourcePath);
-        File.WriteAllText(Path.Combine(sourcePath, "file.txt"), "data");
-
-        var store = CreateBoundAttempt(installPath, sourcePath, out var attemptId);
-        var exactPath = store.GetAttempt(attemptId).SnapshotPath!;
-        Directory.Delete(exactPath, true);
-        Assert.Throws<DirectoryNotFoundException>(() => store.ClaimRecovery(attemptId, 0));
-        Assert.Equal(DurableUpdateAttemptStatus.SnapshotBound, store.GetAttempt(attemptId).Status);
-
-        var another = Guid.NewGuid();
-        store.Begin(another);
-        var missing = Path.Combine(installPath, StorageManager.BackupRootDirectory, "backup-missing-" + another.ToString("N"));
-        store.ReserveSnapshot(another, missing);
-        Assert.Throws<DirectoryNotFoundException>(() => store.BindSnapshot(another, missing));
-
-        var statePath = Path.Combine(DurableUpdateAttemptStore.GetDirectory(installPath), attemptId.ToString("N") + ".state");
-        File.WriteAllBytes(statePath, new byte[] { 0 });
-        Assert.Throws<InvalidDataException>(() => StorageManager.CleanBackup(installPath, keepVersions: 0));
-    }
-
-    [Fact]
-    public void Legacy_v1_bound_snapshot_is_still_pinned_but_cannot_be_promoted_or_verified()
-    {
-        var installPath = Path.Combine(_root, "legacy-install");
-        var snapshotPath = Path.Combine(installPath, StorageManager.BackupRootDirectory, "backup-legacy-attempt");
-        var tempRoot = Path.Combine(_root, "legacy-ipc");
-        Directory.CreateDirectory(snapshotPath);
-        Directory.CreateDirectory(tempRoot);
-        File.WriteAllText(Path.Combine(snapshotPath, "file.txt"), "legacy");
-        using (var archive = ZipFile.Open(Path.Combine(_root, "package.zip"), ZipArchiveMode.Create))
-        using (var writer = new StreamWriter(archive.CreateEntry("updated.txt").Open()))
-            writer.Write("must-not-apply");
-        var attemptId = Guid.NewGuid();
-        WriteLegacyBoundAttempt(installPath, attemptId, snapshotPath);
-        var store = new DurableUpdateAttemptStore(installPath);
-
+        var store = CreateVerifyingAttempt(installPath, out attemptId);
         var record = store.GetAttempt(attemptId);
-        Assert.Equal(DurableUpdateAttemptStatus.SnapshotBound, record.Status);
-        Assert.Null(record.SnapshotManifestHash);
-        Assert.Throws<InvalidDataException>(() =>
-            store.VerifySnapshotContent(attemptId, snapshotPath, new string('A', 64)));
-        Assert.Throws<InvalidDataException>(() => store.ClaimRecovery(attemptId, 0));
-        var contract = CreateAttemptContract(installPath, attemptId, snapshotPath);
-        contract.SnapshotManifestHash = new string('A', 64);
-        var provider = new EncryptedFileProcessContractProvider(Path.Combine(tempRoot, "GeneralUpdate", "ipc"));
-        provider.Send(contract);
-        Assert.Equal("rejected", RunRequiredAttemptProbe(tempRoot, attemptId));
-        Assert.False(File.Exists(Path.Combine(installPath, "updated.txt")));
 
-        StorageManager.CleanBackup(installPath, keepVersions: 0);
+        var contract = CreateContract(installPath, record.SnapshotPath!);
+        new EncryptedFileProcessContractProvider(ipcDirectory).Send(contract);
 
-        Assert.True(Directory.Exists(snapshotPath));
-        Assert.Null(store.GetAttempt(attemptId).SnapshotManifestHash);
-    }
-
-    private ProcessContract CreateAttemptContract(string installPath, Guid attemptId, string snapshotPath, string bowl = "")
-    {
-        var contract = ConfigurationMapper.MapToProcessContract(new UpdateContext
-        {
-            MainAppName = "App.exe",
-            InstallPath = installPath,
-            ClientVersion = "1.0.0",
-            LastVersion = "2.0.0",
-            AppSecretKey = "test-key",
-            BackupDirectory = snapshotPath,
-            TempPath = _root,
-            Encoding = Encoding.UTF8,
-            Format = Format.Zip,
-            PatchEnabled = false,
-            Bowl = bowl,
-            DurableUpdateAttemptId = attemptId
-        }, new List<VersionEntry>
-        {
-            new()
-            {
-                Name = "package",
-                Version = "2.0.0",
-                Hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                    File.ReadAllBytes(Path.Combine(_root, "package.zip")))),
-                AppType = (int)AppType.Client,
-                PackageType = (int)PackageType.Full
-            }
-        },
-            BlackDefaults.DefaultFormats, BlackDefaults.DefaultFiles, BlackDefaults.DefaultDirectories);
-        contract.SnapshotManifestHash = new DurableUpdateAttemptStore(installPath).GetAttempt(attemptId)
-            .SnapshotManifestHash;
-        return contract;
-    }
-
-    private static string RunRequiredAttemptProbe(string tempRoot, Guid attemptId)
-    {
         var start = CreateProbeStart("attempt-apply");
         ConfigureProbeTemp(start, tempRoot);
-        start.EnvironmentVariables[DurableUpdateAttemptStore.RequiredAttemptIdEnvironmentVariable] = attemptId.ToString("D");
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Failed to start required-attempt probe.");
-        return Finish(process);
+        using var child = Process.Start(start) ?? throw new InvalidOperationException("Failed to start update child.");
+        Assert.Equal("applied", Finish(child));
+
+        Assert.Equal(UpdateAttemptPhase.RolledBack, store.GetAttempt(attemptId).Phase);
+        Assert.Equal("before-update", File.ReadAllText(Path.Combine(installPath, "app-state.txt")));
+        Assert.Equal("snapshot", File.ReadAllText(Path.Combine(installPath, "file.txt")));
+        // The probe's TEMP was redirected to tempRoot, so its per-install IPC scope
+        // (and the failure-version marker) lives under tempRoot.
+        var markerPath = Path.Combine(tempRoot, "GeneralUpdate", "ipc",
+            InstallScope.Compute(installPath), "UpgradeFail.enc");
+        Assert.True(File.Exists(markerPath), $"Missing failure-version marker: {markerPath}");
+        Assert.False(Directory.Exists(record.SnapshotPath), "The snapshot should be cleaned up after a rollback.");
+        Assert.False(Directory.Exists(record.PackageDirectory), "The package directory should be cleaned up after a rollback.");
+        Assert.Null(store.FindActiveAttempt());
     }
 
-    private static void ConfigureProbeTemp(ProcessStartInfo start, string tempRoot)
+    // ────────────────────────── helpers ──────────────────────────
+
+    private string CreateSource()
     {
-        start.EnvironmentVariables["TEMP"] = tempRoot;
-        start.EnvironmentVariables["TMP"] = tempRoot;
-        start.EnvironmentVariables["TMPDIR"] = tempRoot;
+        var sourcePath = Path.Combine(_root, "source-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sourcePath);
+        File.WriteAllText(Path.Combine(sourcePath, "file.txt"), "snapshot");
+        File.WriteAllText(Path.Combine(_root, "package.zip"), "invalid archive");
+        return sourcePath;
+    }
+
+    /// <summary>Reserves, backs up and binds a real snapshot for an already-created attempt.</summary>
+    private static string BindSnapshot(string installPath, DurableUpdateAttemptStore store, Guid attemptId)
+    {
+        var snapshotPath = Path.Combine(installPath, StorageManager.BackupRootDirectory,
+            "backup-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "-" + attemptId.ToString("N"));
+        var sourcePath = Path.Combine(installPath, "source-" + attemptId.ToString("N"));
+        Directory.CreateDirectory(sourcePath);
+        File.WriteAllText(Path.Combine(sourcePath, "file.txt"), "snapshot");
+        store.ReserveSnapshot(attemptId, snapshotPath);
+        StorageManager.Backup(sourcePath, snapshotPath, Array.Empty<string>(), createOnly: true,
+            rejectReparsePoints: true);
+        store.BindSnapshot(attemptId, snapshotPath);
+        return snapshotPath;
+    }
+
+    /// <summary>
+    /// Drives an attempt through the full client-side phase order:
+    /// Downloading → snapshot binding → Ready → Installing → Verifying.
+    /// </summary>
+    private DurableUpdateAttemptStore CreateVerifyingAttempt(string installPath, out Guid attemptId)
+    {
+        var store = CreateInstallingAttempt(installPath, out attemptId);
+        store.MarkVerifying(attemptId, TimeSpan.FromSeconds(60), null);
+        return store;
+    }
+
+    /// <summary>Drives an attempt through Downloading → snapshot binding → Ready → Installing.</summary>
+    private DurableUpdateAttemptStore CreateInstallingAttempt(string installPath, out Guid attemptId)
+    {
+        var store = CreateReadyAttempt(installPath, out attemptId);
+        store.ClaimInstalling(attemptId, launcherPid: 0);
+        return store;
+    }
+
+    /// <summary>Drives an attempt through Downloading → snapshot binding → Ready.</summary>
+    private DurableUpdateAttemptStore CreateReadyAttempt(string installPath, out Guid attemptId)
+    {
+        var sourcePath = CreateSource();
+        attemptId = Guid.NewGuid();
+        var snapshotPath = Path.Combine(installPath, StorageManager.BackupRootDirectory,
+            "backup-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "-" + attemptId.ToString("N"));
+        var store = new DurableUpdateAttemptStore(installPath);
+        store.Begin(attemptId);
+        var packageDirectory = Path.Combine(installPath, "packages", attemptId.ToString("N"));
+        Directory.CreateDirectory(packageDirectory);
+        store.MarkDownloading(attemptId, "2.0.0", packageDirectory, isForcibly: false);
+        store.ReserveSnapshot(attemptId, snapshotPath);
+        StorageManager.Backup(sourcePath, snapshotPath, Array.Empty<string>(), createOnly: true,
+            rejectReparsePoints: true);
+        store.BindSnapshot(attemptId, snapshotPath);
+        store.MarkReady(attemptId);
+        return store;
     }
 
     private DurableUpdateAttemptStore CreateBoundAttempt(string installPath, string sourcePath, out Guid attemptId)
@@ -766,6 +651,43 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
             rejectReparsePoints: true);
         store.BindSnapshot(attemptId, snapshotPath);
         return store;
+    }
+
+    private ProcessContract CreateContract(string installPath, string snapshotPath)
+    {
+        return ConfigurationMapper.MapToProcessContract(new UpdateContext
+        {
+            MainAppName = "App.exe",
+            InstallPath = installPath,
+            ClientVersion = "1.0.0",
+            LastVersion = "2.0.0",
+            AppSecretKey = "test-key",
+            BackupDirectory = snapshotPath,
+            TempPath = _root,
+            Encoding = Encoding.UTF8,
+            Format = Format.Zip,
+            PatchEnabled = false,
+            LaunchClientAfterUpdate = false
+        }, new List<VersionEntry>
+        {
+            new()
+            {
+                Name = "package",
+                Version = "2.0.0",
+                Hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                    File.ReadAllBytes(Path.Combine(_root, "package.zip")))),
+                AppType = (int)AppType.Client,
+                PackageType = (int)PackageType.Full
+            }
+        },
+            BlackDefaults.DefaultFormats, BlackDefaults.DefaultFiles, BlackDefaults.DefaultDirectories);
+    }
+
+    private static void ConfigureProbeTemp(ProcessStartInfo start, string tempRoot)
+    {
+        start.EnvironmentVariables["TEMP"] = tempRoot;
+        start.EnvironmentVariables["TMP"] = tempRoot;
+        start.EnvironmentVariables["TMPDIR"] = tempRoot;
     }
 
     private static void WriteLegacyBoundAttempt(string installPath, Guid attemptId, string snapshotPath)
@@ -875,26 +797,5 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
-
-    private sealed class ReportOnlyStrategy : AbstractStrategy
-    {
-        protected override PipelineBuilder BuildPipeline(PipelineContext context)
-        {
-            if (context.Get<string>("ZipFilePath").Contains("client-failure", StringComparison.Ordinal))
-                throw new InvalidOperationException("Synthetic package failure.");
-            return new PipelineBuilder(context);
-        }
-    }
-
-    private sealed class ProcessStartStrategy : AbstractStrategy
-    {
-        protected override PipelineBuilder BuildPipeline(PipelineContext context) => new(context);
-
-        public Process Launch(ProcessStartInfo startInfo, Guid attemptId)
-        {
-            RequiredDurableUpdateAttemptId = attemptId;
-            return StartProcess(startInfo) ?? throw new InvalidOperationException("Failed to launch process probe.");
-        }
     }
 }

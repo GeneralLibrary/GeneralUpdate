@@ -1,8 +1,7 @@
 using System;
 using System.IO;
-using System.Security.Cryptography;
-using System.Text;
 using GeneralUpdate.Core.Configuration;
+using GeneralUpdate.Core.FileSystem;
 
 namespace GeneralUpdate.Core.Ipc;
 
@@ -27,14 +26,7 @@ internal static class IpcScope
         if (string.IsNullOrWhiteSpace(installPath))
             return LegacyDirectory;
 
-        var identity = Path.GetFullPath(installPath)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            .ToLowerInvariant();
-        byte[] hash;
-        using (var sha = SHA256.Create())
-            hash = sha.ComputeHash(Encoding.UTF8.GetBytes(identity));
-        var scope = BitConverter.ToString(hash, 0, 8).Replace("-", string.Empty).ToLowerInvariant(); // 16 hex chars
-        return Path.Combine(Path.GetTempPath(), IpcRootName, IpcLeafName, scope);
+        return Path.Combine(Path.GetTempPath(), IpcRootName, IpcLeafName, InstallScope.Compute(installPath));
     }
 
     /// <summary>

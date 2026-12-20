@@ -1,4 +1,4 @@
-﻿<div align="center">
+<div align="center">
 
 ![](./imgs/LOGO白1.png)
 
@@ -89,7 +89,7 @@ GeneralUpdate是一款基于.NET Standard2.0 Apache 2.0协议开源的跨平台�
 | 🚀 `generalupdate-init` | `/generalupdate-init` | 双项目脚手架 + Bootstrap 配置 |
 | 🎨 `generalupdate-ui` | `/generalupdate-ui` | 自动检测 UI 框架，生成全状态更新窗口 |
 | ⚙️ `generalupdate-strategy` | `/generalupdate-strategy` | 6 种策略决策树 + 平台矩阵 |
-| 🔧 `generalupdate-advanced` | `/generalupdate-advanced` | 10+ 扩展点、IPC、Bowl、AOT |
+| 🔧 `generalupdate-advanced` | `/generalupdate-advanced` | 10+ 扩展点、IPC、AOT |
 | 🩺 `generalupdate-troubleshoot` | `/generalupdate-troubleshoot` | 50+ 已知问题诊断 |
 
 

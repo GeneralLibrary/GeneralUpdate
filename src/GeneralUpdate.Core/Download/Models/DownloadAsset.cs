@@ -26,6 +26,7 @@ public record DownloadAsset(
     string? AuthToken = null,
     string? Format = null,
     string? Password = null,
+    string? Signature = null,
     object? VersionContext = null,
     bool IsPasswordPlaintext = false
 )
