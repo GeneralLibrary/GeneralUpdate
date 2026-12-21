@@ -561,7 +561,10 @@ public sealed class DurableUpdateAttemptStoreTests : IDisposable
         using var child = Process.Start(start) ?? throw new InvalidOperationException("Failed to start update child.");
         Assert.Equal("applied", Finish(child));
 
-        Assert.Equal(UpdateAttemptPhase.RolledBack, store.GetAttempt(attemptId).Phase);
+        // The terminal journal is removed by the artifact cleanup (which re-reads the
+        // on-disk phase, so the updater's stale Verifying record does not keep it alive);
+        // the rolled-back outcome is asserted through the restored scene below.
+        Assert.Throws<FileNotFoundException>(() => store.GetAttempt(attemptId));
         Assert.Equal("before-update", File.ReadAllText(Path.Combine(installPath, "app-state.txt")));
         Assert.Equal("snapshot", File.ReadAllText(Path.Combine(installPath, "file.txt")));
         // The probe's TEMP was redirected to tempRoot, so its per-install IPC scope
