@@ -221,8 +221,11 @@ internal sealed class UpdateScheduler
             // updater and exit this process: files this process still has loaded cannot
             // be overwritten, so an in-process restore would fail on the running
             // executable and leave a mixed old/new installation behind.
-            await RollBackViaUpdaterAsync(record).ConfigureAwait(false);
-            return true;
+            var exiting = await RollBackViaUpdaterAsync(record).ConfigureAwait(false);
+            // The updater was launched and this process is exiting: the cycle is handled.
+            // When the launch failed, the in-process fallback restore ran instead and
+            // normal scheduling may resume.
+            return !exiting;
         }
 
         var confirmed = await RunStartupVerificationAsync(record).ConfigureAwait(false);
@@ -236,8 +239,10 @@ internal sealed class UpdateScheduler
     /// fenced recovery and waits for this process to exit first) and then exiting this
     /// one. Falls back to an in-process restore only when the updater cannot be launched —
     /// that restore may fail on file locks and is preserved for the next startup.
+    /// Returns <c>true</c> when the updater was launched and this process is exiting;
+    /// <c>false</c> when the launch failed and the in-process fallback restore ran instead.
     /// </summary>
-    private async Task RollBackViaUpdaterAsync(DurableUpdateAttemptRecord record)
+    private async Task<bool> RollBackViaUpdaterAsync(DurableUpdateAttemptRecord record)
     {
         try
         {
@@ -254,17 +259,19 @@ internal sealed class UpdateScheduler
         {
             GeneralTracer.Warn($"UpdateScheduler: updater relaunch failed for attempt {record.AttemptId:N}; falling back to an in-process restore.");
             await RollBackInProcessAsync(record).ConfigureAwait(false);
-            return;
+            return false;
         }
         RequestExit();
+        return true;
     }
 
     /// <summary>
     /// Runs the startup self-check. Returns <c>true</c> when the attempt reached a
     /// terminal outcome in this call (commit or rollback) and normal scheduling may
-    /// resume; <c>false</c> when confirmation is still pending (automatic grace period).
+    /// resume; <c>false</c> when confirmation is still pending (automatic grace period)
+    /// or the process is exiting so a relaunched updater can roll the attempt back.
     /// </summary>
-    private async Task<bool> RunStartupVerificationAsync(DurableUpdateAttemptRecord record)
+    internal async Task<bool> RunStartupVerificationAsync(DurableUpdateAttemptRecord record)
     {
         if (!_startupVerificationEnabled)
         {
@@ -289,8 +296,14 @@ internal sealed class UpdateScheduler
 
             if (!healthy)
             {
-                await RollBackInProcessAsync(record).ConfigureAwait(false);
-                return true;
+                // The self-check failed while this process's own files are loaded and
+                // locked — an in-process restore would fail on the running executable
+                // and leave a mixed old/new installation behind (same reasoning as the
+                // Verifying-timeout recovery). Hand the fenced restore to a freshly
+                // launched updater and exit; the in-process fallback only runs when the
+                // updater cannot be launched at all.
+                var exiting = await RollBackViaUpdaterAsync(record).ConfigureAwait(false);
+                return !exiting;
             }
             await Confirm(record).ConfigureAwait(false);
             return true;
@@ -458,8 +471,12 @@ internal sealed class UpdateScheduler
 
     private async Task RunCheckCycleAsync()
     {
-        // Report replay and diagnostic flush already ran at startup (RunAsync); the
-        // outboxes drain themselves in the background, so check cycles skip the catch-up.
+        // Write-ahead reports and diagnostic bundles are replayed/flushed at startup and
+        // again before every check cycle (at-least-once contract). Both are non-blocking:
+        // the replay only holds the queue lock while entries are pending, and the
+        // diagnostic flush runs in the background (single-flight inside the uploader).
+        await ReplayReportsAsync().ConfigureAwait(false);
+        FlushDiagnostics();
         _cancellationToken.ThrowIfCancellationRequested();
         await _strategy.ExecuteAsync().ConfigureAwait(false);
     }

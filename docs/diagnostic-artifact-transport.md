@@ -12,7 +12,9 @@ Core ships two independent diagnostic channels:
 
 ## Schema 3 bundle (kind=update)
 
-`POST {endpoint}` (multipart/form-data, `X-Tenant-Id` header):
+`POST {endpoint}` (multipart/form-data). Optional host-supplied identity headers
+(e.g. `X-Tenant-Id`) travel via `DiagnosticUploadHeaders`; Core never interprets
+their names:
 
 | Field | Meaning |
 |---|---|

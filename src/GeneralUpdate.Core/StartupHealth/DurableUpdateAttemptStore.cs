@@ -573,10 +573,33 @@ public sealed class DurableUpdateAttemptStore
         // cannot grow unbounded and a restored previous-version binary (which may predate
         // the newest journal format) never trips over leftover records. Non-terminal
         // attempts keep their journal — recovery may still need it.
-        if (record.Phase is UpdateAttemptPhase.Committed or UpdateAttemptPhase.RolledBack or UpdateAttemptPhase.Failed)
+        //
+        // The caller's record is frequently stale (the phase advanced through CAS after
+        // it was read — e.g. a Verifying record handed to MarkCommitted/MarkRolledBack
+        // just before this call), so the terminal decision reads the on-disk phase; a
+        // missing or unreadable journal falls back to the caller's view.
+        if (IsTerminalOnDisk(record) ||
+            record.Phase is UpdateAttemptPhase.Committed or UpdateAttemptPhase.RolledBack or UpdateAttemptPhase.Failed)
         {
             FileSystem.FileCleanup.TryDeleteFile(StatePath(record.AttemptId), "DurableUpdateAttemptStore");
             FileSystem.FileCleanup.TryDeleteFile(CreationPath(record.AttemptId), "DurableUpdateAttemptStore");
+        }
+    }
+
+    /// <summary>Whether the attempt's journal on disk records a terminal phase.</summary>
+    private bool IsTerminalOnDisk(DurableUpdateAttemptRecord record)
+    {
+        try
+        {
+            return ReadState(record.AttemptId).Phase
+                is UpdateAttemptPhase.Committed or UpdateAttemptPhase.RolledBack or UpdateAttemptPhase.Failed;
+        }
+        catch (Exception ex)
+        {
+            // The journal is gone (already cleaned) or unreadable — TryDeleteFile
+            // tolerates missing files either way.
+            GeneralTracer.Warn($"DurableUpdateAttemptStore: journal cleanup could not re-read attempt {record.AttemptId}: {ex.Message}");
+            return false;
         }
     }
 

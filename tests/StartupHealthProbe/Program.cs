@@ -5,6 +5,13 @@ using GeneralUpdate.Core.Configuration;
 using GeneralUpdate.Core.Download.Reporting;
 using System.Diagnostics;
 
+if (args.Length == 0)
+{
+    // Launched bare (e.g. as a rollback stub by the scheduler tests, which only needs
+    // Process.Start to succeed): do nothing and exit cleanly.
+    return;
+}
+
 if (args.Length == 1 && args[0] == "attempt-apply")
 {
     // Full updater flow: contract is read inside LaunchAsync for the Upgrade role;
