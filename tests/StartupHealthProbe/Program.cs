@@ -3,19 +3,121 @@ using GeneralUpdate.Core.FileSystem;
 using GeneralUpdate.Core;
 using GeneralUpdate.Core.Configuration;
 using GeneralUpdate.Core.Download.Reporting;
+using GeneralUpdate.Core.Event;
+using GeneralUpdate.Core.Hooks;
 using System.Diagnostics;
+using System.Linq;
 
+// The E2E tests copy this probe's apphost into the installation tree as the updater
+// executable ("StartupHealthProbe.exe"). The framework launches it with no command-line
+// arguments, so the role is supplied through an environment variable instead and parsed
+// through the very same argument handling below.
 if (args.Length == 0)
 {
-    // Launched bare (e.g. as a rollback stub by the scheduler tests, which only needs
-    // Process.Start to succeed): do nothing and exit cleanly.
+    var appRole = Environment.GetEnvironmentVariable("GU_APP_ROLE");
+    var envRole = Environment.GetEnvironmentVariable("GU_PROBE_ROLE");
+    if (string.IsNullOrWhiteSpace(envRole))
+    {
+        if (string.Equals(appRole, "wait", StringComparison.Ordinal))
+        {
+            // A "new version" that never confirms and never exits: the guardian's
+            // verification deadline rolls it back (RollBackAsync stops it first).
+            Thread.Sleep(Timeout.Infinite);
+            return;
+        }
+        if (string.Equals(appRole, "crash", StringComparison.Ordinal))
+        {
+            // A "new version" that crashes right away: the guardian sees the non-zero
+            // exit code and rolls the attempt back. Preferred over the hanging variant
+            // because the process does not hold the caller's stdout pipes open.
+            Environment.ExitCode = 3;
+            return;
+        }
+        // Launched bare (e.g. as a rollback stub by the scheduler tests, which only needs
+        // Process.Start to succeed): do nothing and exit cleanly.
+        return;
+    }
+    args = envRole.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+}
+
+if (args.Length >= 4 && args[0] == "client-launch")
+{
+    // Real client flow against a local test server: manifest discovery → version check →
+    // download → package staging → IPC contract → journal Ready → the install decision
+    // (immediate via UpdateReady.InstallNow, deferred to process exit, or a fresh-version
+    // startup that runs the health confirmation path).
+    var updateUrl = args[1];
+    var installPath = args[2];
+    var signalPath = args[3];
+    var mode = args.Length > 4 ? args[4] : "ready";
+
+
+    // This probe may auto-launch the updater process (immediate install, install-on-exit,
+    // or the rollback handover). The framework starts that process with no arguments, so
+    // pre-seed the role the child probe should run.
+    Environment.SetEnvironmentVariable("GU_PROBE_ROLE", "attempt-apply");
+    if (mode == "selfcheck-fail")
+    {
+        // The "new version" launched by the guardian hangs: the verification deadline
+        // passes, RollBackAsync stops it and restores the snapshot.
+        Environment.SetEnvironmentVariable("GU_APP_ROLE", "wait");
+    }
+
+    var bootstrap = new GeneralUpdateBootstrap();
+    if (mode == "selfcheck-fail")
+    {
+        // The failing self-check needs the verification handover: in guardian mode
+        // (the default) a clean child exit would commit without any self-check.
+        bootstrap.StartupHealthHooks<FailingSelfCheckHooks>();
+        bootstrap.SetOption(Option.LaunchClientAfterUpdate, false);
+    }
+    if (mode == "installnow")
+        bootstrap.AddListenerUpdateReady((_, readyArgs) => readyArgs.InstallNow = true);
+
+    var request = new UpdateRequest
+    {
+        UpdateUrl = updateUrl,
+        AppSecretKey = "test-key",
+        MainAppName = "App.exe",
+        InstallPath = installPath,
+        // Reports travel to a sibling endpoint on the same test server.
+        ReportUrl = new Uri(new Uri(updateUrl), "./report").ToString(),
+        // Keep the updater runtime out of snapshots: the updater process locks its own
+        // files, so a rollback must never try to overwrite them.
+        Files = new List<string> { "App.exe", "*.deps.json", "*.runtimeconfig.json" },
+        Directories = new List<string> { "updater" }
+    };
+    if (mode.StartsWith("poll:", StringComparison.Ordinal))
+    {
+        var interval = TimeSpan.FromSeconds(int.Parse(mode.AsSpan(5)));
+        bootstrap.SetOption(Option.PollInterval, interval);
+    }
+    bootstrap.SetConfig(request);
+    bootstrap.SetOption(Option.AppType, AppType.Client);
+    await bootstrap.LaunchAsync();
+
+    var signal = mode switch
+    {
+        "confirm" => bootstrap.ConfirmHealthy() ? "confirmed" : "confirm-rejected",
+        _ => "launched"
+    };
+    File.WriteAllText(signalPath, signal);
+    if (mode == "installnow")
+    {
+        // The immediate install launched the updater and requested this process to exit;
+        // give the updater a moment to read the contract before the graceful shutdown lands.
+        Thread.Sleep(TimeSpan.FromSeconds(15));
+    }
     return;
 }
 
 if (args.Length == 1 && args[0] == "attempt-apply")
 {
     // Full updater flow: contract is read inside LaunchAsync for the Upgrade role;
-    // the journal decides between apply, verification guard and rollback.
+    // the journal decides between apply, verification guard and rollback. The role
+    // variable is cleared first so any process this updater launches (e.g. the new
+    // version in guardian mode) runs bare instead of recursing into the updater role.
+    Environment.SetEnvironmentVariable("GU_PROBE_ROLE", null);
     await new GeneralUpdateBootstrap()
         .SetOption(Option.AppType, AppType.Upgrade)
         .LaunchAsync();
@@ -258,4 +360,10 @@ else
         ? store.ConfirmHealthy(id)
         : store.ReportFailure(id, StartupHealthStatus.Failed);
     Console.WriteLine(changed ? "changed" : "unchanged");
+}
+
+/// <summary>Startup self-check that always reports the new version as unhealthy.</summary>
+internal sealed class FailingSelfCheckHooks : IStartupHealthHooks
+{
+    public Task<bool> OnStartupSelfCheckAsync(HookContext ctx) => Task.FromResult(false);
 }

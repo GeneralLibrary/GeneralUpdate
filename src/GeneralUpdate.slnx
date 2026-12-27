@@ -13,6 +13,7 @@
   <Folder Name="/tests/">
     <Project Path="../tests/ClientTest/ClientTest.csproj" />
     <Project Path="../tests/CoreTest/CoreTest.csproj" />
+    <Project Path="../tests/CoreNet48SmokeTest/CoreNet48SmokeTest.csproj" />
     <Project Path="../tests/StartupHealthProbe/StartupHealthProbe.csproj" />
     <Project Path="../tests/DifferentialTest/DifferentialTest.csproj" />
     <Project Path="../tests/DrivelutionTest/DrivelutionTest.csproj" />

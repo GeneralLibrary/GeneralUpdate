@@ -571,7 +571,11 @@ public class GeneralUpdateBootstrap : AbstractBootstrap<GeneralUpdateBootstrap, 
         _configInfo.RetryInterval = GetOption(Option.RetryInterval);
         _configInfo.VerifyChecksum = GetOption(Option.VerifyChecksum);
         _configInfo.DiffMode = GetOption(Option.DiffMode);
-        _configInfo.StartupHealthTimeout = GetOption(Option.StartupHealthTimeout);
+        // Preserve the value the IPC contract carried over from the client (a client that
+        // configured a custom window must not silently get the local default); the Option
+        // only fills in when nothing was set.
+        if (_configInfo.StartupHealthTimeout <= TimeSpan.Zero)
+            _configInfo.StartupHealthTimeout = GetOption(Option.StartupHealthTimeout);
         if (_configInfo.StartupHealthTimeout <= TimeSpan.Zero)
             _configInfo.StartupHealthTimeout = TimeSpan.FromSeconds(120);
         // Diagnostic upload and state-directory settings come from the UpdateRequest
