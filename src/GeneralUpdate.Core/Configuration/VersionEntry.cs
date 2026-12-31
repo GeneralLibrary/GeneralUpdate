@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text.Json.Serialization;
 
 namespace GeneralUpdate.Core.Configuration;
@@ -257,4 +258,22 @@ public class VersionEntry : VersionIdentity
     /// </summary>
     [JsonPropertyName("fallbackFullFormat")]
     public string? FallbackFullFormat { get; set; }
+
+    /// <summary>
+    ///     Diagnostic upload endpoint issued by the server for anonymous artifact upload
+    ///     (e.g. <c>http://host/Fault/UploadArtifact</c>). Null when the server does not
+    ///     issue the diagnostic contract. The host-side
+    ///     <see cref="UpdateConfiguration.DiagnosticUploadEnabled" /> switch remains the
+    ///     opt-in gate — the server only supplies the endpoint, which is mirrored to the
+    ///     upgrade process via the IPC contract.
+    /// </summary>
+    [JsonPropertyName("diagnosticUploadUrl")]
+    public string? DiagnosticUploadUrl { get; set; }
+
+    /// <summary>
+    ///     Identity headers the client must attach to diagnostic uploads (e.g.
+    ///     <c>X-Tenant-Id</c> for anonymous multi-tenant servers). Null when not issued.
+    /// </summary>
+    [JsonPropertyName("diagnosticUploadHeaders")]
+    public Dictionary<string, string>? DiagnosticUploadHeaders { get; set; }
 }
