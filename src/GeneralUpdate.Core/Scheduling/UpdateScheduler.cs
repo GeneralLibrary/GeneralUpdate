@@ -484,12 +484,16 @@ internal sealed class UpdateScheduler
     /// <summary>Uploads pending diagnostic bundles in the background — never blocks the check.</summary>
     private void FlushDiagnostics()
     {
-        if (_diagnosticUploader == null) return;
+        // The bootstrap-time uploader is null when the diagnostic endpoint arrives
+        // server-side (per-check response); the strategy rebuilds it during the check,
+        // so prefer the strategy's current instance before giving up.
+        var uploader = _diagnosticUploader ?? (_strategy as ClientStrategy)?.DiagnosticUploader;
+        if (uploader == null) return;
         _ = Task.Run(async () =>
         {
             try
             {
-                await _diagnosticUploader.FlushAsync(_cancellationToken).ConfigureAwait(false);
+                await uploader.FlushAsync(_cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

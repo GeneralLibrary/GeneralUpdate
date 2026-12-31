@@ -482,6 +482,19 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
         {
             GeneralTracer.Warn($"UpdateStrategy: report replay before exit failed: {ex.Message}");
         }
+
+        // Diagnostics get the same one-more-chance treatment: the background cycle
+        // flush may never run in short-lived hosts (the exit happens before the
+        // next poll tick), so drain pending bundles here before the process ends.
+        try
+        {
+            if (DiagnosticUploader is { } uploader)
+                await uploader.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: diagnostic flush before exit failed: {ex.Message}");
+        }
     }
 
     /// <summary>Waits for the launching application to exit so its files are no longer locked.</summary>

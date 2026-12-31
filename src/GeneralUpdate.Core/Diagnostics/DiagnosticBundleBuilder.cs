@@ -70,10 +70,19 @@ public static class DiagnosticBundleBuilder
                 AddEntry(archive, "os-info.json", BuildOsInfo(MaxOsInfoChars), files);
                 AddEntry(archive, "failure.json", BuildFailureJson(failure, MaxFailureJsonChars), files);
 #if NET8_0_OR_GREATER
-                var eventLog = EventLogCollector.Collect(
-                    DateTimeOffset.UtcNow - eventLogWindow, MaxEventLogEntries,
-                    MaxEventLogMessageChars, MaxEventLogTotalChars);
-                if (eventLog != null) AddEntry(archive, "event-log.json", eventLog, files);
+                // Event log is an optional section: a missing EventLog assembly, a stopped
+                // event service or an ACL denial must not take down the whole bundle.
+                try
+                {
+                    var eventLog = EventLogCollector.Collect(
+                        DateTimeOffset.UtcNow - eventLogWindow, MaxEventLogEntries,
+                        MaxEventLogMessageChars, MaxEventLogTotalChars);
+                    if (eventLog != null) AddEntry(archive, "event-log.json", eventLog, files);
+                }
+                catch (Exception ex)
+                {
+                    GeneralTracer.Warn($"DiagnosticBundleBuilder: event-log section skipped — {ex.Message}");
+                }
 #endif
                 var trace = ReadTraceExcerpt(MaxTraceBytes);
                 if (trace != null) AddEntry(archive, "trace.log", trace, files);
