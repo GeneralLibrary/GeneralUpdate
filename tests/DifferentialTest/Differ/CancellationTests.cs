@@ -72,7 +72,11 @@ namespace DifferentialTest.Differ
                 () => differ.CleanAsync(oldPath, newPath, patchPath, cts.Token));
 
             stopwatch.Stop();
-            Assert.True(stopwatch.ElapsedMilliseconds < 3000,
+            // 10s budget: healthy checkpoints cancel within a few hundred milliseconds; the
+            // budget only has to stay far below "the full 4-8MB diff ran to completion".
+            // 3s was proven too tight on CI, where sibling test DLLs saturate the runner's
+            // CPU (the collection's DisableParallelization cannot span processes).
+            Assert.True(stopwatch.ElapsedMilliseconds < 10_000,
                 $"Cancellation observed after {stopwatch.ElapsedMilliseconds}ms — checkpoints are too coarse.");
             Assert.False(File.Exists(patchPath) && new FileInfo(patchPath).Length > 0);
         }
@@ -94,7 +98,11 @@ namespace DifferentialTest.Differ
                 () => differ.CleanAsync(oldPath, newPath, patchPath, cts.Token));
 
             stopwatch.Stop();
-            Assert.True(stopwatch.ElapsedMilliseconds < 3000,
+            // 10s budget: healthy checkpoints cancel within a few hundred milliseconds; the
+            // budget only has to stay far below "the full 4-8MB diff ran to completion".
+            // 3s was proven too tight on CI, where sibling test DLLs saturate the runner's
+            // CPU (the collection's DisableParallelization cannot span processes).
+            Assert.True(stopwatch.ElapsedMilliseconds < 10_000,
                 $"Cancellation observed after {stopwatch.ElapsedMilliseconds}ms — checkpoints are too coarse.");
         }
 
@@ -126,7 +134,11 @@ namespace DifferentialTest.Differ
                 () => differ.DirtyAsync(oldPath, outPath, patchPath, cts.Token));
 
             stopwatch.Stop();
-            Assert.True(stopwatch.ElapsedMilliseconds < 3000,
+            // 10s budget: healthy checkpoints cancel within a few hundred milliseconds; the
+            // budget only has to stay far below "the full 4-8MB diff ran to completion".
+            // 3s was proven too tight on CI, where sibling test DLLs saturate the runner's
+            // CPU (the collection's DisableParallelization cannot span processes).
+            Assert.True(stopwatch.ElapsedMilliseconds < 10_000,
                 $"Cancellation observed after {stopwatch.ElapsedMilliseconds}ms — checkpoints are too coarse.");
         }
     }

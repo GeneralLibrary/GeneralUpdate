@@ -93,11 +93,16 @@ public class AssemblyContextExtensionLoaderTests : IDisposable
 
         Assert.Null(_loader.GetLoaded("loader-test-id"));
 
-        // Collectible ALC should become collectible once unrooted.
-        for (var i = 0; i < 3 && contextRef.IsAlive; i++)
+        // Collectible ALC should become collectible once unrooted. Poll instead of a fixed
+        // handful of GC passes: a CI runner's concurrent/server GC may need more cycles and
+        // a little wall-clock time to actually free the context. A real leak (a live root)
+        // never collects, so the polling budget does not weaken the assertion.
+        for (var i = 0; i < 20 && contextRef.IsAlive; i++)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Thread.Sleep(10);
         }
 
         Assert.False(contextRef.IsAlive, "the AssemblyLoadContext should have been collected after unload");
