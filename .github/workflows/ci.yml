@@ -31,14 +31,41 @@ jobs:
 
       - name: Test (Windows)
         if: runner.os == 'Windows'
-        run: dotnet test ./src/GeneralUpdate.slnx -c Release --no-build --filter "FullyQualifiedName!~ConfiginfoBuilderTests&FullyQualifiedName!~CleanBackup_KeepsOnlyRecentVersions&FullyQualifiedName!~SharedMemoryProvider_RoundTrip&FullyQualifiedName!~AutoProvider_ThrowsWhenAllFail&FullyQualifiedName!~DefaultRetryPolicy_ExponentialBackoff"
+        # Three of the five historical exclusion filters (ConfiginfoBuilderTests,
+        # SharedMemoryProvider_RoundTrip, AutoProvider_ThrowsWhenAllFail) match no
+        # test anymore; the remaining two pass three consecutive local rounds and are
+        # re-enabled here — remove the filter again if they flake in CI.
+        run: dotnet test ./src/GeneralUpdate.slnx -c Release --no-build
+
+      # Coverage is collected in a separate run: instrumentation slows every method call
+      # down, which breaks the timing-sensitive cross-process E2E and single-flight tests.
+      # Those keep their functional value in the step above and are excluded here only.
+      - name: Test (Windows, with coverage)
+        if: runner.os == 'Windows'
+        run: dotnet test ./src/GeneralUpdate.slnx -c Release --no-build --filter "FullyQualifiedName!~ClientLifecycleE2ETests&FullyQualifiedName!~Cross_process_single_flight" --collect:"XPlat Code Coverage" --results-directory ./coverage
 
       - name: Test (Ubuntu - cross-platform)
         if: runner.os == 'Linux'
         run: |
-          dotnet test tests/CoreTest/CoreTest.csproj -c Release --no-build --filter "FullyQualifiedName!~ConfiginfoBuilderTests"
+          dotnet test tests/CoreTest/CoreTest.csproj -c Release --no-build
           dotnet test tests/DifferentialTest/DifferentialTest.csproj -c Release --no-build
           dotnet test tests/DrivelutionTest/DrivelutionTest.csproj -c Release --no-build --filter "FullyQualifiedName!~Acceptance"
+
+      - name: Generate coverage report
+        if: runner.os == 'Windows'
+        run: |
+          dotnet tool install -g dotnet-reportgenerator-globaltool
+          reportgenerator -reports:"./coverage/**/coverage.cobertura.xml" -targetdir:"./coverage/html" -reporttypes:"Html;TextSummary" -title:"GeneralUpdate.Core coverage"
+
+      - name: Upload coverage report
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-${{ github.run_id }}
+          path: |
+            ./coverage/html
+            ./coverage/*/coverage.cobertura.xml
+          retention-days: 14
 
   aot-verify:
     strategy:

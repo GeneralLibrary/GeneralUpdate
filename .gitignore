@@ -194,3 +194,7 @@ FakesAssemblies/
 src/.vs
 src/.idea
 src/global.json
+
+# Local test-coverage output and agent workspace
+coverage-core/
+.zcode/

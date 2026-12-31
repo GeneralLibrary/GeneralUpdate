@@ -45,9 +45,13 @@ public sealed class ArtifactUploadClient
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _endpoint = endpoint ?? throw new ArgumentNullException(nameof(endpoint));
-        if (!endpoint.IsAbsoluteUri || endpoint.Scheme != Uri.UriSchemeHttps ||
+        // HTTPS required for production endpoints; plain HTTP is only allowed for
+        // loopback hosts (127.0.0.1/localhost) so local server deployments can
+        // still collect diagnostics in development and integration-test setups.
+        var loopback = endpoint.IsLoopback;
+        if (!endpoint.IsAbsoluteUri || (endpoint.Scheme != Uri.UriSchemeHttps && !loopback) ||
             !string.IsNullOrEmpty(endpoint.UserInfo) || !string.IsNullOrEmpty(endpoint.Fragment))
-            throw new ArgumentException("The artifact endpoint must be an absolute HTTPS URI without credentials or a fragment.", nameof(endpoint));
+            throw new ArgumentException("The artifact endpoint must be an absolute HTTPS URI (or loopback HTTP) without credentials or a fragment.", nameof(endpoint));
         _extraHeaders = extraHeaders is { Count: > 0 } ? ToSnapshot(extraHeaders) : null;
         _extraFormFields = extraFormFields is { Count: > 0 } ? ToSnapshot(extraFormFields) : null;
         if (maxZipBytes <= 0 || maxZipBytes > RequestLimit)
@@ -95,12 +99,18 @@ public sealed class ArtifactUploadClient
         form.Add(file, "file", guid + ".zip");
 
         // Global auth provider + custom headers first (same extension points the status
-        // reporter uses), then the client-scoped diagnostic headers.
+        // reporter uses), then the client-scoped diagnostic headers. A diagnostic header
+        // with the same name replaces the global one (server-issued identity must win,
+        // and duplicate names would concatenate on the wire, breaking server-side
+        // single-value validation like X-Tenant-Id).
         await HttpClientProvider.ApplyAuthAsync(request, cancellationToken).ConfigureAwait(false);
         if (_extraHeaders != null)
         {
             foreach (var header in _extraHeaders)
+            {
+                request.Headers.Remove(header.Key);
                 request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
         }
 
         var requestLength = form.Headers.ContentLength;

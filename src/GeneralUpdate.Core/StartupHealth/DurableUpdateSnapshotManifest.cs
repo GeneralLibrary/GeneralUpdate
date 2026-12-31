@@ -381,8 +381,20 @@ internal static class DurableUpdateSnapshotManifest
     }
 
     private static bool PathEquals(string left, string right) =>
-        string.Equals(Path.GetFullPath(left), Path.GetFullPath(right),
+        string.Equals(NormalizePathForCompare(left), NormalizePathForCompare(right),
             Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    /// <summary>
+    /// Full path with any trailing directory separator removed, so a BaseDirectory-style
+    /// value ("C:\app\") compares equal to the same path recorded without one ("C:\app").
+    /// Multi-target safe (TrimEndingDirectorySeparator needs net6.0+).
+    /// </summary>
+    private static string NormalizePathForCompare(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var trimmed = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return trimmed.Length == 0 ? full : trimmed;
+    }
 
     private sealed class Entry
     {

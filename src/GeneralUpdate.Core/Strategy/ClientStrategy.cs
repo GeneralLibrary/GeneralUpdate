@@ -429,6 +429,67 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
     /// </list>
     /// </para>
     /// </remarks>
+    /// <summary>
+    ///     Applies the server-issued diagnostic contract from the version-check response
+    ///     entries to the configuration: upload endpoint and identity headers (e.g.
+    ///     X-Tenant-Id) for anonymous artifact upload. The host-side
+    ///     <see cref="UpdateConfiguration.DiagnosticUploadEnabled" /> switch stays the
+    ///     opt-in gate — the server only supplies the endpoint; the values are mirrored
+    ///     to the upgrade process through the IPC contract. A host-provided value wins
+    ///     and is never overwritten.
+    /// </summary>
+    internal static void ApplyServerDiagnosticContract(
+        UpdateConfiguration config, IReadOnlyList<Download.Models.DownloadAsset> assets)
+    {
+        foreach (var asset in assets)
+        {
+            if (asset.VersionContext is not VersionEntry entry)
+                continue;
+
+            if (!string.IsNullOrWhiteSpace(entry.DiagnosticUploadUrl)
+                && string.IsNullOrWhiteSpace(config.DiagnosticUploadUrl))
+            {
+                config.DiagnosticUploadUrl = entry.DiagnosticUploadUrl;
+                GeneralTracer.Info("ClientStrategy: server issued a diagnostic upload endpoint.");
+            }
+
+            if (entry.DiagnosticUploadHeaders is { Count: > 0 }
+                && (config.DiagnosticUploadHeaders is null || config.DiagnosticUploadHeaders.Count == 0))
+            {
+                config.DiagnosticUploadHeaders = entry.DiagnosticUploadHeaders;
+            }
+
+            // All entries share the same contract — the first VersionEntry decides.
+            return;
+        }
+    }
+
+    /// <summary>
+    ///     Builds the diagnostic uploader when the server has just issued the endpoint.
+    ///     The bootstrap creates it before the first version check, so a server-issued
+    ///     contract arrives after <c>TryCreate</c> has already returned null; rebuild
+    ///     here so the current cycle's failures can still be captured and uploaded.
+    /// </summary>
+    private void EnsureDiagnosticUploader()
+    {
+        if (DiagnosticUploader is not null
+            || !_configInfo!.DiagnosticUploadEnabled
+            || string.IsNullOrWhiteSpace(_configInfo.DiagnosticUploadUrl))
+            return;
+
+        try
+        {
+            var stateRoot = FileSystem.UpdateStateDirectory.ForInstall(
+                _configInfo.InstallPath, _configInfo.StateDirectory);
+            DiagnosticUploader = Diagnostics.DiagnosticUploader.TryCreate(
+                _configInfo, stateRoot, (int)OsStrategyResolver.GetPlatform());
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"ClientStrategy: diagnostic uploader rebuild failed — {ex.Message}");
+        }
+    }
+
     private async Task ExecuteStandardWorkflowAsync()
     {
         GeneralTracer.Info(
@@ -464,6 +525,11 @@ public class ClientStrategy : IStrategy, ICancellableWorkflow
 
         // Call server validation — returns assets from the two Validate calls
         var sourceResult = await downloadSource.ListAsync().ConfigureAwait(false);
+
+        // Server-issued diagnostic contract: endpoint + identity headers for anonymous
+        // artifact upload. Host-side DiagnosticUploadEnabled stays the opt-in switch.
+        ApplyServerDiagnosticContract(_configInfo!, sourceResult.Assets);
+        EnsureDiagnosticUploader();
 
         var localClientVersion = _configInfo!.ClientVersion;
         var localUpgradeVersion = _configInfo.UpgradeClientVersion ?? localClientVersion;

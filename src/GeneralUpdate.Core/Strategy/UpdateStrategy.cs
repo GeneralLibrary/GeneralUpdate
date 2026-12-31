@@ -385,6 +385,18 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
     private async Task RollBackAsync(DurableUpdateAttemptStore journal, DurableUpdateAttemptRecord record,
         System.Diagnostics.Process? stopRunningProcess = null)
     {
+        // Re-read the record: callers may hold a snapshot taken before MarkVerifying
+        // wrote the post-install paths hash, and RestoreExact needs it to remove the
+        // files the new version introduced.
+        try
+        {
+            record = journal.GetAttempt(record.AttemptId);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: could not refresh the attempt record for the rollback: {ex.Message}");
+        }
+
         if (stopRunningProcess is { HasExited: false })
         {
             // The unhealthy new version must be stopped before its files are restored —
@@ -469,6 +481,19 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
         catch (Exception ex)
         {
             GeneralTracer.Warn($"UpdateStrategy: report replay before exit failed: {ex.Message}");
+        }
+
+        // Diagnostics get the same one-more-chance treatment: the background cycle
+        // flush may never run in short-lived hosts (the exit happens before the
+        // next poll tick), so drain pending bundles here before the process ends.
+        try
+        {
+            if (DiagnosticUploader is { } uploader)
+                await uploader.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            GeneralTracer.Warn($"UpdateStrategy: diagnostic flush before exit failed: {ex.Message}");
         }
     }
 
