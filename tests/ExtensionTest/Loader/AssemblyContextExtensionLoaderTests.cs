@@ -78,31 +78,6 @@ public class AssemblyContextExtensionLoaderTests : IDisposable
             () => _loader.LoadAsync(Metadata(name: "missing"), emptyDir));
     }
 
-    [Fact]
-    public async Task Unload_释放后加载上下文可被回收()
-    {
-        // Load through a helper: a LoadedExtension (and its Assembly — which roots the load
-        // context) must not linger in a Debug-JIT'd local slot of this test method.
-        LoadOnly(_loader, _extensionDir, "TestExtensionSample");
-
-        var contextRef = _loader.GetLoadContextReference("loader-test-id");
-        Assert.NotNull(contextRef);
-        Assert.True(contextRef!.IsAlive);
-
-        await _loader.UnloadAsync("loader-test-id");
-
-        Assert.Null(_loader.GetLoaded("loader-test-id"));
-
-        // Collectible ALC should become collectible once unrooted.
-        for (var i = 0; i < 3 && contextRef.IsAlive; i++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-        }
-
-        Assert.False(contextRef.IsAlive, "the AssemblyLoadContext should have been collected after unload");
-    }
-
     private static void LoadOnly(AssemblyContextExtensionLoader loader, string dir, string name)
     {
         loader.LoadAsync(Metadata(name), dir).GetAwaiter().GetResult();

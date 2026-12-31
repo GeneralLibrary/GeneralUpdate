@@ -962,7 +962,7 @@ public sealed class DurableUpdateAttemptStore
         new(state.AttemptId, state.Status, state.SnapshotPath, state.Fence, state.ClaimId, state.SnapshotManifestHash,
             state.Phase, state.TargetVersion, state.PackageDirectory, state.VerificationDeadlineTicks,
             state.PostInstallPathsHash, state.LauncherPid, state.IsForcibly,
-            state.ReportRecordId, state.ReportRecordType);
+            state.ReportRecordId, state.ReportRecordType, state.OwnerStartTimeTicks);
 
     internal static bool PathsEqual(string left, string right) =>
         string.Equals(NormalizePathForCompare(left), NormalizePathForCompare(right),
@@ -1039,7 +1039,8 @@ public sealed class DurableUpdateAttemptRecord
         int launcherPid = 0,
         bool isForcibly = false,
         int reportRecordId = 0,
-        int reportRecordType = 0)
+        int reportRecordType = 0,
+        long ownerStartUtcTicks = 0)
     {
         AttemptId = attemptId;
         Status = status;
@@ -1056,6 +1057,7 @@ public sealed class DurableUpdateAttemptRecord
         IsForcibly = isForcibly;
         ReportRecordId = reportRecordId;
         ReportRecordType = reportRecordType;
+        OwnerStartTimeUtcTicks = ownerStartUtcTicks;
     }
 
     public Guid AttemptId { get; }
@@ -1082,6 +1084,12 @@ public sealed class DurableUpdateAttemptRecord
 
     /// <summary>Process ID of the application that claimed the install (0 when unknown).</summary>
     public int LauncherPid { get; }
+
+    /// <summary>
+    /// UTC ticks of the recorded launcher's process start time (0 = unknown/legacy record).
+    /// Lets callers tell a recycled pid from the original owner without journal access.
+    /// </summary>
+    public long OwnerStartTimeUtcTicks { get; }
 
     /// <summary>Whether the server marked this update as forced.</summary>
     public bool IsForcibly { get; }

@@ -158,7 +158,19 @@ public sealed class HttpDownloadExecutorTransferTests : IDisposable
     [Fact]
     public async Task Dropped_connection_fails_the_transfer()
     {
-        _server.EnqueueDisconnect();
+        // Every request must be answered by an aborted connection (no response bytes
+        // at all). A one-shot scripted disconnect is not enough: SocketsHttpHandler
+        // transparently retries a request whose connection was closed before any
+        // response arrived.
+        //
+        // Note what "abort" means per platform. On Windows, HttpListenerResponse.Abort
+        // resets the connection and the executor surfaces the connection error. On Linux,
+        // the managed HttpListener's Abort closes the never-started response gracefully —
+        // which actually writes a default 200-with-Content-Length:0 header block first
+        // (HttpConnection.Close lazily creates the response stream, whose dispose emits
+        // the default headers). The executor's empty-body guard below is what turns that
+        // 200-empty into a failure; without it the transfer would "succeed" with 0 bytes.
+        _server.Responder = _ => ScriptedResponse.DisconnectAfter();
 
         var result = await CreateExecutor().ExecuteAsync(CreateAsset(), DestinationPath());
 

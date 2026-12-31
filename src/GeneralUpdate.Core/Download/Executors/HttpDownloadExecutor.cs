@@ -174,6 +174,17 @@ public class HttpDownloadExecutor : IDownloadExecutor
 
             var totalBytes = response.Content.Headers.ContentLength ?? -1;
 
+            // A zero/unknown-length payload for an asset the plan declares non-empty is a
+            // broken source, not a completed transfer: the length check below compares
+            // against totalBytes, so 0 (or absent) would accept a wholly empty response as
+            // success. A Linux managed-HttpListener "abort", for one, completes a
+            // never-started response with default empty headers instead of truly dropping
+            // the connection — without this guard that quirk records a dropped transfer
+            // as a successful 0-byte download.
+            if (totalBytes <= 0 && asset.Size > 0 && existingBytes == 0)
+                throw new HttpRequestException(
+                    $"Server returned an empty body for '{asset.Name}' (expected {asset.Size} bytes).");
+
             var mode = existingBytes > 0 ? FileMode.Append : FileMode.Create;
             var directory = Path.GetDirectoryName(destPath);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
