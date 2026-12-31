@@ -135,7 +135,7 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
                 // recorded launcher process to exit first, or the restore trips over its
                 // file locks (loaded executables cannot be overwritten on Windows).
                 if (record is { LauncherPid: > 0 })
-                    await WaitForProcessExitAsync(record.LauncherPid).ConfigureAwait(false);
+                    await WaitForProcessExitAsync(record.LauncherPid, record.OwnerStartTimeUtcTicks).ConfigureAwait(false);
                 await RollBackAsync(journal, record).ConfigureAwait(false);
                 return;
             }
@@ -155,7 +155,7 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
 
             // Wait for the launching application to exit before touching its files.
             if (record is { LauncherPid: > 0 })
-                await WaitForProcessExitAsync(record.LauncherPid).ConfigureAwait(false);
+                await WaitForProcessExitAsync(record.LauncherPid, record.OwnerStartTimeUtcTicks).ConfigureAwait(false);
 
             // Apply MainApp updates -- Client already applied Upgrade packages, IPC only has MainApp versions
             var pipelineSucceeded = true;
@@ -502,27 +502,21 @@ public class UpdateStrategy : IStrategy, ICancellableWorkflow
     /// Returns after the deadline regardless — the apply pipeline surfaces any lock error
     /// and the failure path restores the snapshot.
     /// </remarks>
-    private static async Task WaitForProcessExitAsync(int pid)
+    /// <summary>
+    /// Waits until the recorded launcher process exits. The pid alone is not an identity:
+    /// operating systems recycle pids quickly, so the wait compares the process start time
+    /// against the start time recorded at claim time — a mismatch means the original
+    /// launcher exited and a different process merely inherited its pid, and waiting out
+    /// the full budget would needlessly delay the apply or rollback.
+    /// </summary>
+    private static async Task WaitForProcessExitAsync(int pid, long ownerStartUtcTicks)
     {
         var deadline = DateTime.UtcNow + UpdateScheduler.LauncherExitWait;
         GeneralTracer.Info($"UpdateStrategy: waiting for the launching process {pid} to exit.");
         while (DateTime.UtcNow < deadline)
         {
-            Process? process = null;
-            try
-            {
-                process = Process.GetProcessById(pid);
-            }
-            catch (ArgumentException)
-            {
-                break; // already exited
-            }
-            if (process == null || process.HasExited)
-            {
-                process?.Dispose();
+            if (!DurableUpdateAttemptStore.IsOwnerAlive(pid, ownerStartUtcTicks))
                 break;
-            }
-            process.Dispose();
             await Task.Delay(250).ConfigureAwait(false);
         }
         GeneralTracer.Info("UpdateStrategy: launcher wait finished; proceeding with the apply.");

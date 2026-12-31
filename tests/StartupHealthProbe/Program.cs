@@ -49,7 +49,14 @@ if (args.Length >= 4 && args[0] == "client-launch")
     var updateUrl = args[1];
     var installPath = args[2];
     var signalPath = args[3];
-    var mode = args.Length > 4 ? args[4] : "ready";
+    var rawMode = args.Length > 4 ? args[4] : "ready";
+    // "-hold" suffix: after staging, park the process forever instead of returning.
+    // A graceful exit would fire the exit-time install hook, claim the attempt and
+    // launch the updater — racing any test that wants to drive the updater itself.
+    // Hold-mode probes are killed by the test, so the attempt stays Ready and the
+    // contract stays in place for the test's own updater launch.
+    var hold = rawMode.EndsWith("-hold", StringComparison.Ordinal);
+    var mode = hold ? rawMode[..^"-hold".Length] : rawMode;
 
 
     // This probe may auto-launch the updater process (immediate install, install-on-exit,
@@ -108,6 +115,8 @@ if (args.Length >= 4 && args[0] == "client-launch")
         // give the updater a moment to read the contract before the graceful shutdown lands.
         Thread.Sleep(TimeSpan.FromSeconds(15));
     }
+    if (hold)
+        Thread.Sleep(Timeout.Infinite);
     return;
 }
 

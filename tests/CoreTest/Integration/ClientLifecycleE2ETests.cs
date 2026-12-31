@@ -223,6 +223,22 @@ public sealed class ClientLifecycleE2ETests : IDisposable
         return manifest.RootElement.GetProperty("clientVersion").GetString() ?? string.Empty;
     }
 
+    /// <summary>One-line journal state for failure diagnostics (phase/status of the active attempt).</summary>
+    private static string DescribeJournalState(string installPath)
+    {
+        try
+        {
+            var record = new DurableUpdateAttemptStore(installPath).FindActiveAttempt();
+            return record == null
+                ? "no active attempt"
+                : $"phase={record.Phase}, status={record.Status}, attempt={record.AttemptId:N}";
+        }
+        catch (Exception ex)
+        {
+            return $"journal unreadable: {ex.Message}";
+        }
+    }
+
     // ────────────────────────── scenarios ──────────────────────────
 
     [Fact]
@@ -234,9 +250,14 @@ public sealed class ClientLifecycleE2ETests : IDisposable
         {
             var requestUrl = server.BaseUrl + "update";
 
-            // 1) The client stages the update and publishes the contract.
+            // 1) The client stages the update and publishes the contract. The hold mode
+            //    parks the probe after staging: a graceful exit would fire the exit-time
+            //    install hook, claim the attempt and launch an updater that consumes the
+            //    contract — racing the updater this scenario launches itself. The kill
+            //    leaves the attempt Ready with the launcher gone, exactly the state a
+            //    dead launcher hands to a fresh updater.
             var stagedSignal = SignalPath("staged.signal");
-            using (var client = StartProbe(ClientProbeStart(requestUrl, installPath, stagedSignal, "ready")))
+            using (var client = StartProbe(ClientProbeStart(requestUrl, installPath, stagedSignal, "ready-hold")))
             {
                 var signal = await WaitForSignalAsync(stagedSignal);
                 Assert.Equal("launched", signal);
@@ -250,10 +271,20 @@ public sealed class ClientLifecycleE2ETests : IDisposable
             Assert.True(File.Exists(Path.Combine(IpcScope.ForInstall(installPath), "process_info.enc")),
                 "The contract must exist while the attempt is Ready.");
 
+            // The updater never launches against an unclaimed Ready attempt (MarkVerifying
+            // requires Installing), so claim the install the way the client's install
+            // decision would have — launcher pid 0 because the launcher is already dead.
+            Assert.True(new DurableUpdateAttemptStore(installPath).ClaimInstalling(record.AttemptId, launcherPid: 0),
+                "The Ready attempt must accept the install claim.");
+
             // 2) The updater applies the staged packages, launches the new version as its
             //    guardian and commits when the new version exits cleanly.
-            await RunProbeAsync(UpdaterProbeStart(installPath), TimeSpan.FromSeconds(120));
-            Assert.Equal("installed-by-updater", File.ReadAllText(Path.Combine(installPath, "added.txt")));
+            var updaterOutput = await RunProbeAsync(UpdaterProbeStart(installPath), TimeSpan.FromSeconds(120));
+            var addedPath = Path.Combine(installPath, "added.txt");
+            Assert.True(File.Exists(addedPath),
+                $"The updater did not install 'added.txt' (journal: {DescribeJournalState(installPath)}).\n" +
+                $"Updater stdout:\n{updaterOutput}");
+            Assert.Equal("installed-by-updater", File.ReadAllText(addedPath));
             Assert.Equal("2.0.0", ReadManifestVersion(installPath));
 
             Assert.Null(new DurableUpdateAttemptStore(installPath).FindActiveAttempt());
@@ -348,16 +379,21 @@ public sealed class ClientLifecycleE2ETests : IDisposable
         {
             var requestUrl = server.BaseUrl + "update";
 
-            // Stage + apply, exactly like the happy path. The selfcheck-fail mode makes
-            // the staging probe seed GU_APP_ROLE=wait, which the guardian's new version
-            // inherits and hangs on (the verification deadline then rolls everything back).
+            // Stage + apply, exactly like the happy path. The hold mode keeps the probe
+            // alive after staging so the exit-time install hook cannot claim the attempt
+            // or launch a competing updater; the kill leaves it Ready for this scenario's
+            // own updater. The selfcheck-fail mode seeds GU_APP_ROLE=wait, which the
+            // guardian's new version inherits and hangs on (the verification deadline
+            // then rolls everything back).
             var stagedSignal = SignalPath("selfcheck-stage.signal");
-            using (var client = StartProbe(ClientProbeStart(requestUrl, installPath, stagedSignal, "selfcheck-fail")))
+            using (var client = StartProbe(ClientProbeStart(requestUrl, installPath, stagedSignal, "selfcheck-fail-hold")))
             {
                 await WaitForSignalAsync(stagedSignal);
                 if (!client.HasExited) client.Kill(entireProcessTree: true);
             }
             var record = WaitForPhase(installPath, UpdateAttemptPhase.Ready);
+            Assert.True(new DurableUpdateAttemptStore(installPath).ClaimInstalling(record.AttemptId, launcherPid: 0),
+                "The Ready attempt must accept the install claim.");
             var snapshotPath = record.SnapshotPath!;
             // Republish the contract in guardian mode with a 2s verification window. The
             // client seeded GU_APP_ROLE=wait, so the guardian's "new version" hangs, the
@@ -442,9 +478,11 @@ public sealed class ClientLifecycleE2ETests : IDisposable
         {
             var requestUrl = server.BaseUrl + "update";
 
-            // Stage through the real client flow first.
+            // Stage through the real client flow first. The hold mode parks the probe so
+            // the exit-time install hook cannot claim the attempt or launch an updater
+            // that would race the rollback this scenario drives; the kill leaves it Ready.
             var stagedSignal = SignalPath("expired-stage.signal");
-            using (var client = StartProbe(ClientProbeStart(requestUrl, installPath, stagedSignal, "ready")))
+            using (var client = StartProbe(ClientProbeStart(requestUrl, installPath, stagedSignal, "ready-hold")))
             {
                 await WaitForSignalAsync(stagedSignal);
                 if (!client.HasExited) client.Kill(entireProcessTree: true);
@@ -454,7 +492,8 @@ public sealed class ClientLifecycleE2ETests : IDisposable
             // Shrink the verification window to something already elapsed, so the next
             // client startup sees an expired deadline and hands the rollback to the updater.
             var journal = new DurableUpdateAttemptStore(installPath);
-            journal.ClaimInstalling(record.AttemptId, launcherPid: 0);
+            Assert.True(journal.ClaimInstalling(record.AttemptId, launcherPid: 0),
+                "The Ready attempt must accept the install claim.");
             journal.MarkVerifying(record.AttemptId, TimeSpan.FromMilliseconds(1), null, PackageRecordId, 1);
             await Task.Delay(TimeSpan.FromSeconds(2));
 

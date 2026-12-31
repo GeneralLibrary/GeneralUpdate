@@ -159,8 +159,10 @@ internal sealed class UpdateScheduler
             case UpdateAttemptPhase.Downloading:
                 // A Downloading record owned by a still-running instance is a live
                 // preparation, not an interruption — yield this cycle instead of
-                // deleting its packages out from under it.
-                if (record.LauncherPid > 0 && ProcessAlive(record.LauncherPid))
+                // deleting its packages out from under it. The recorded start time
+                // keeps a recycled pid from being mistaken for a live owner, which
+                // would stall every future check cycle.
+                if (record.LauncherPid > 0 && DurableUpdateAttemptStore.IsOwnerAlive(record.LauncherPid, record.OwnerStartTimeUtcTicks))
                 {
                     GeneralTracer.Info($"UpdateScheduler: attempt {record.AttemptId:N} is being prepared by process {record.LauncherPid}; yielding this cycle.");
                     return false;
@@ -464,8 +466,6 @@ internal sealed class UpdateScheduler
             GeneralTracer.Warn($"UpdateScheduler: attempt outcome report failed: {ex.Message}");
         }
     }
-
-    private static bool ProcessAlive(int pid) => StartupHealth.DurableUpdateAttemptStore.IsProcessAlive(pid);
 
     // ══════════════════════════ Check cycles ══════════════════════════
 
