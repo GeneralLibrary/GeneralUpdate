@@ -38,11 +38,13 @@ jobs:
         run: dotnet test ./src/GeneralUpdate.slnx -c Release --no-build
 
       # Coverage is collected in a separate run: instrumentation slows every method call
-      # down, which breaks the timing-sensitive cross-process E2E and single-flight tests.
-      # Those keep their functional value in the step above and are excluded here only.
+      # down, which breaks the timing-sensitive cross-process E2E and single-flight tests,
+      # and the data collector keeps a collectible AssemblyLoadContext alive after unload,
+      # so AssemblyContextCollectibilityTests can never pass here. All of those keep their
+      # functional value in the step above and are excluded here only.
       - name: Test (Windows, with coverage)
         if: runner.os == 'Windows'
-        run: dotnet test ./src/GeneralUpdate.slnx -c Release --no-build --filter "FullyQualifiedName!~ClientLifecycleE2ETests&FullyQualifiedName!~Cross_process_single_flight" --collect:"XPlat Code Coverage" --results-directory ./coverage
+        run: dotnet test ./src/GeneralUpdate.slnx -c Release --no-build --filter "FullyQualifiedName!~ClientLifecycleE2ETests&FullyQualifiedName!~Cross_process_single_flight&FullyQualifiedName!~AssemblyContextCollectibility" --collect:"XPlat Code Coverage" --results-directory ./coverage
 
       - name: Test (Ubuntu - cross-platform)
         if: runner.os == 'Linux'
