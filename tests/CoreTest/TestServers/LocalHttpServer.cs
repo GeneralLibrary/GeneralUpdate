@@ -42,11 +42,18 @@ public sealed class RecordedRequest
 }
 
 /// <summary>
-///     One scripted outbound response. <see cref="Disconnect"/> aborts the connection without
-///     sending anything (simulates a dropped transport); <see cref="Delay"/> holds the response
+///     One scripted outbound response. <see cref="Disconnect"/> aborts the connection
+///     without sending anything (simulates a dropped transport); <see cref="Delay"/> holds the response
 ///     back (simulates a slow/stalled server); a custom <see cref="Status"/> plus body covers
 ///     everything from 206 Range slices to 503 report rejections and 416 responses.
 /// </summary>
+/// <remarks>
+///     Platform quirk to know about: on Windows an aborted response resets the connection,
+///     but the managed (Linux/macOS) HttpListener's Abort actually completes the
+///     never-started response with default 200/Content-Length:0 headers before closing —
+///     a "dropped transport" surfaces to the client as an empty 200 there, and consumers
+///     must treat an empty body against a declared non-empty size as a failure themselves.
+/// </remarks>
 public sealed class ScriptedResponse
 {
     public int Status { get; set; } = 200;
